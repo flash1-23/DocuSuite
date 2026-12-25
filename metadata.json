@@ -1,0 +1,6 @@
+{
+  "name": "DocuSuite",
+  "description": "Unified AI document assistant (RAG with semantic search & citations) and structured invoice/resume JSON extractor with strict schema validation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

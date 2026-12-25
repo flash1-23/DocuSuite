@@ -1,0 +1,4406 @@
+FLAT-PACKED SOURCE CODE FOR TWO INTERNSHIP PROJECTS
+Use the exact paths in each FILE header. This file contains source and project text files only.
+
+=== FILE: DocuMind-AI/app.py ===
+"""Streamlit web interface for DocuMind AI – Intelligent Document Assistant."""
+
+from __future__ import annotations
+
+import html
+
+import streamlit as st
+
+from config import config
+from document_processor import DocumentProcessingError, process_document
+from embeddings import EmbeddingError, EmbeddingService
+from rag_pipeline import RAGPipeline, RAGPipelineError
+from vector_store import ChromaVectorStore, RetrievedChunk, VectorStoreError
+
+st.set_page_config(
+    page_title="DocuMind AI – Intelligent Document Assistant",
+    page_icon="📘",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+CUSTOM_CSS = """
+<style>
+    .stApp {
+        background: #0b1020;
+        color: #e2e8f0;
+    }
+    section[data-testid="stSidebar"] {
+        background-color: #11182c;
+        border-right: 1px solid #1f2a44;
+    }
+    .documind-header {
+        padding: 0.75rem 0 1.25rem 0;
+        border-bottom: 1px solid #1f2a44;
+        margin-bottom: 1.25rem;
+    }
+    .documind-title {
+        font-size: 1.75rem;
+        font-weight: 700;
+        color: #f8fafc;
+        margin: 0;
+        letter-spacing: -0.02em;
+    }
+    .documind-subtitle {
+        font-size: 0.92rem;
+        color: #94a3b8;
+        margin: 0.35rem 0 0 0;
+    }
+    .stat-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 0.75rem;
+        margin: 0.75rem 0 1rem 0;
+    }
+    .stat-box {
+        background: #161f38;
+        border: 1px solid #243252;
+        border-radius: 10px;
+        padding: 0.65rem 0.85rem;
+    }
+    .stat-label {
+        font-size: 0.75rem;
+        color: #94a3b8;
+        margin: 0;
+    }
+    .stat-value {
+        font-size: 1.2rem;
+        font-weight: 700;
+        color: #f8fafc;
+        margin: 0.1rem 0 0 0;
+        font-variant-numeric: tabular-nums;
+    }
+    .doc-item {
+        background: #161f38;
+        border: 1px solid #243252;
+        border-radius: 10px;
+        padding: 0.6rem 0.8rem;
+        margin-bottom: 0.5rem;
+    }
+    .doc-name {
+        font-size: 0.86rem;
+        font-weight: 600;
+        color: #f1f5f9;
+        margin: 0;
+        word-break: break-word;
+    }
+    .doc-meta {
+        font-size: 0.74rem;
+        color: #94a3b8;
+        margin: 0.2rem 0 0 0;
+    }
+    .source-card {
+        background: #11182c;
+        border: 1px solid #243252;
+        border-radius: 8px;
+        padding: 0.75rem 0.9rem;
+        margin-bottom: 0.55rem;
+    }
+    .source-header {
+        font-size: 0.78rem;
+        font-weight: 600;
+        color: #c7d2fe;
+        margin-bottom: 0.35rem;
+    }
+    .source-text {
+        font-size: 0.82rem;
+        color: #cbd5e1;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        margin: 0;
+    }
+</style>
+"""
+st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+
+
+@st.cache_resource(show_spinner="Loading embedding model...")
+def get_embedding_service() -> EmbeddingService:
+    """Load the Sentence Transformer embedding model once per server process."""
+    return EmbeddingService(config.embedding_model)
+
+
+@st.cache_resource(show_spinner=False)
+def get_vector_store() -> ChromaVectorStore:
+    """Initialize persistent ChromaDB storage once per server process."""
+    return ChromaVectorStore(
+        persist_directory=config.chroma_dir,
+        collection_name=config.collection_name,
+    )
+
+
+def init_session_state() -> None:
+    """Initialize Streamlit session state variables."""
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+    if "top_k" not in st.session_state:
+        st.session_state.top_k = config.default_top_k
+    if "chunk_size" not in st.session_state:
+        st.session_state.chunk_size = config.chunk_size
+    if "chunk_overlap" not in st.session_state:
+        st.session_state.chunk_overlap = config.chunk_overlap
+
+
+def render_sources(sources: list[RetrievedChunk]) -> None:
+    """Display expandable source snippets for a generated response."""
+    if not sources:
+        return
+    with st.expander(f"Source References ({len(sources)})", expanded=False):
+        for idx, src in enumerate(sources, start=1):
+            page_text = f" · Page {src.page}" if src.page is not None else ""
+            header = f"{idx}. {src.filename}{page_text} · Chunk {src.chunk_index + 1} · Similarity {src.score:.3f}"
+            safe_header = html.escape(header)
+            safe_text = html.escape(src.text)
+            st.markdown(
+                f'<div class="source-card">'
+                f'<div class="source-header">{safe_header}</div>'
+                f'<p class="source-text">{safe_text}</p>'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+
+def index_uploaded_files(
+    uploaded_files: list,
+    vector_store: ChromaVectorStore,
+    embedding_service: EmbeddingService,
+    chunk_size: int,
+    chunk_overlap: int,
+) -> None:
+    """Validate, chunk, embed, and store newly uploaded PDF/TXT documents."""
+    progress = st.sidebar.progress(0, text="Preparing documents...")
+    total = len(uploaded_files)
+
+    for idx, uploaded_file in enumerate(uploaded_files, start=1):
+        filename = uploaded_file.name
+        progress.progress((idx - 1) / total, text=f"Processing {filename}...")
+        try:
+            file_bytes = uploaded_file.getvalue()
+            processed = process_document(
+                filename=filename,
+                file_bytes=file_bytes,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+                save_to_disk=True,
+            )
+
+            if vector_store.document_exists(processed.file_hash):
+                st.sidebar.info(f"Skipped duplicate: {processed.filename}")
+                continue
+
+            progress.progress((idx - 0.5) / total, text=f"Embedding {filename}...")
+            texts = [chunk.text for chunk in processed.chunks]
+            vectors = embedding_service.embed_documents(texts)
+            inserted = vector_store.add_document(processed, vectors)
+
+            if inserted > 0:
+                st.sidebar.success(f"Indexed {processed.filename} ({inserted} chunks)")
+            else:
+                st.sidebar.info(f"Skipped duplicate: {processed.filename}")
+        except (DocumentProcessingError, EmbeddingError, VectorStoreError) as exc:
+            st.sidebar.error(f"{filename}: {exc}")
+        except Exception as exc:
+            st.sidebar.error(f"Unexpected error for {filename}: {exc}")
+
+    progress.progress(1.0, text="Indexing complete")
+    progress.empty()
+
+
+def main() -> None:
+    """Run the DocuMind AI Streamlit application."""
+    init_session_state()
+
+    try:
+        vector_store = get_vector_store()
+        embedding_service = get_embedding_service()
+    except (VectorStoreError, EmbeddingError) as exc:
+        st.error(f"Initialization failed: {exc}")
+        st.stop()
+
+    pipeline = RAGPipeline(
+        embedding_service=embedding_service,
+        vector_store=vector_store,
+        model_name=config.gemini_model,
+    )
+
+    # Sidebar: Document management & retrieval configuration
+    with st.sidebar:
+        st.markdown("### Document Library")
+
+        uploaded_files = st.file_uploader(
+            "Upload PDF or TXT documents",
+            type=["pdf", "txt"],
+            accept_multiple_files=True,
+            help="Maximum 15 MB per file. Duplicate documents are automatically skipped.",
+        )
+
+        if st.button(
+            "Process & Index Documents",
+            type="primary",
+            use_container_width=True,
+            disabled=not uploaded_files,
+        ):
+            index_uploaded_files(
+                uploaded_files=uploaded_files,
+                vector_store=vector_store,
+                embedding_service=embedding_service,
+                chunk_size=st.session_state.chunk_size,
+                chunk_overlap=st.session_state.chunk_overlap,
+            )
+            st.rerun()
+
+        docs = vector_store.list_documents()
+        total_chunks = vector_store.count_chunks()
+
+        st.markdown(
+            f'<div class="stat-row">'
+            f'<div class="stat-box"><p class="stat-label">Documents</p><p class="stat-value">{len(docs)}</p></div>'
+            f'<div class="stat-box"><p class="stat-label">Vector Chunks</p><p class="stat-value">{total_chunks}</p></div>'
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+
+        if docs:
+            st.markdown("#### Indexed Files")
+            for doc in docs:
+                safe_name = html.escape(doc.filename)
+                safe_type = html.escape(doc.file_type.upper())
+                st.markdown(
+                    f'<div class="doc-item">'
+                    f'<p class="doc-name">{safe_name}</p>'
+                    f'<p class="doc-meta">{safe_type} · {doc.chunk_count} chunks</p>'
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+                if st.button(
+                    f"Remove {doc.filename}",
+                    key=f"remove_{doc.document_id}",
+                    use_container_width=True,
+                ):
+                    removed = vector_store.delete_document(doc.document_id)
+                    st.toast(f"Removed {doc.filename} ({removed} chunks).")
+                    st.rerun()
+
+            st.divider()
+            if st.button("Clear All Documents", use_container_width=True):
+                vector_store.clear_all()
+                st.toast("Cleared all indexed documents and chunks.")
+                st.rerun()
+        else:
+            st.caption("No documents indexed yet. Upload PDF or TXT files to begin.")
+
+        st.divider()
+        with st.expander("Retrieval Settings", expanded=False):
+            st.session_state.top_k = st.slider(
+                "Top-K retrieved chunks",
+                min_value=1,
+                max_value=8,
+                value=st.session_state.top_k,
+                help="Number of most similar document chunks retrieved per question.",
+            )
+            st.session_state.chunk_size = st.number_input(
+                "Chunk size (characters)",
+                min_value=300,
+                max_value=3000,
+                step=100,
+                value=st.session_state.chunk_size,
+            )
+            st.session_state.chunk_overlap = st.number_input(
+                "Chunk overlap (characters)",
+                min_value=0,
+                max_value=600,
+                step=50,
+                value=st.session_state.chunk_overlap,
+            )
+            if st.session_state.chunk_overlap >= st.session_state.chunk_size:
+                st.warning("Chunk overlap must be smaller than chunk size.")
+
+    # Main conversation viewport
+    col_title, col_action = st.columns([5, 1])
+    with col_title:
+        st.markdown(
+            '<div class="documind-header">'
+            '<h1 class="documind-title">DocuMind AI – Intelligent Document Assistant</h1>'
+            '<p class="documind-subtitle">'
+            "Ask questions grounded in your uploaded PDF and TXT documents with verifiable source citations."
+            "</p>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+    with col_action:
+        st.write("")
+        if st.button("Clear Chat", use_container_width=True):
+            st.session_state.messages = []
+            st.rerun()
+
+    if not config.has_api_key:
+        st.warning(
+            "GEMINI_API_KEY is missing. Copy .env.example to .env, add your Gemini API key, and restart Streamlit."
+        )
+
+    if not st.session_state.messages:
+        st.info(
+            "Upload documents in the sidebar, click **Process & Index Documents**, and ask a question below."
+        )
+
+    for message in st.session_state.messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+            if message["role"] == "assistant" and message.get("sources"):
+                render_sources(message["sources"])
+
+    question = st.chat_input("Ask a question about your uploaded documents...")
+    if question:
+        st.session_state.messages.append({"role": "user", "content": question})
+        with st.chat_message("user"):
+            st.markdown(question)
+
+        with st.chat_message("assistant"):
+            with st.spinner("Searching vector database and generating grounded answer..."):
+                try:
+                    history_payload = [
+                        {"role": m["role"], "content": m["content"]}
+                        for m in st.session_state.messages[:-1]
+                    ]
+                    result = pipeline.answer_question(
+                        question=question,
+                        top_k=st.session_state.top_k,
+                        chat_history=history_payload,
+                    )
+                    st.markdown(result.answer)
+                    render_sources(result.sources)
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "content": result.answer,
+                            "sources": result.sources,
+                        }
+                    )
+                except (RAGPipelineError, EmbeddingError, VectorStoreError) as exc:
+                    error_text = f"Unable to answer question: {exc}"
+                    st.error(error_text)
+                    st.session_state.messages.append(
+                        {"role": "assistant", "content": error_text, "sources": []}
+                    )
+                except Exception as exc:
+                    error_text = f"An unexpected error occurred: {exc}"
+                    st.error(error_text)
+                    st.session_state.messages.append(
+                        {"role": "assistant", "content": error_text, "sources": []}
+                    )
+
+
+if __name__ == "__main__":
+    main()
+=== END FILE ===
+
+=== FILE: DocuMind-AI/config.py ===
+"""Central configuration for DocuMind AI."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Immutable application settings loaded from environment variables."""
+
+    app_name: str = "DocuMind AI – Intelligent Document Assistant"
+    gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
+    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    embedding_model: str = os.getenv(
+        "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
+    ).strip()
+
+    chunk_size: int = int(os.getenv("CHUNK_SIZE", "1000"))
+    chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "200"))
+    default_top_k: int = int(os.getenv("TOP_K_RESULTS", "4"))
+
+    max_file_size_mb: int = int(os.getenv("MAX_FILE_SIZE_MB", "15"))
+    allowed_extensions: tuple[str, ...] = (".pdf", ".txt")
+
+    data_dir: Path = BASE_DIR / "data"
+    uploads_dir: Path = BASE_DIR / "data" / "uploads"
+    chroma_dir: Path = BASE_DIR / "chroma_db"
+    collection_name: str = os.getenv("CHROMA_COLLECTION", "documind_chunks").strip()
+
+    not_found_message: str = (
+        "I couldn't find this information in the uploaded documents."
+    )
+
+    def ensure_directories(self) -> None:
+        """Create required local storage directories if they do not exist."""
+        self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        self.chroma_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def has_api_key(self) -> bool:
+        """Return True if a non-empty Gemini API key is configured."""
+        return bool(self.gemini_api_key and self.gemini_api_key != "your_gemini_api_key_here")
+
+
+config = AppConfig()
+config.ensure_directories()
+=== END FILE ===
+
+=== FILE: DocuMind-AI/document_processor.py ===
+"""Document extraction and recursive text chunking for PDF and TXT files."""
+
+from __future__ import annotations
+
+import io
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
+
+from config import config
+from utils.helpers import (
+    compute_sha256,
+    normalize_whitespace,
+    sanitize_filename,
+    validate_uploaded_file,
+)
+
+
+class DocumentProcessingError(Exception):
+    """Raised when extracting or chunking a document fails."""
+
+
+@dataclass(frozen=True)
+class DocumentChunk:
+    """Represents a single chunk prepared for embedding and vector indexing."""
+
+    chunk_id: str
+    text: str
+    metadata: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ProcessedDocument:
+    """Container holding document-level metadata and generated chunks."""
+
+    document_id: str
+    filename: str
+    file_type: str
+    file_hash: str
+    file_size: int
+    page_count: int | None
+    chunks: list[DocumentChunk]
+    uploaded_at: str
+
+
+def extract_pdf_pages(file_bytes: bytes, filename: str) -> tuple[list[tuple[int, str]], int]:
+    """Extract readable text from each page of a PDF document."""
+    try:
+        reader = PdfReader(io.BytesIO(file_bytes))
+    except PdfReadError as exc:
+        raise DocumentProcessingError(
+            f"Could not read PDF '{filename}'. The file may be corrupted or encrypted."
+        ) from exc
+    except Exception as exc:
+        raise DocumentProcessingError(
+            f"Unexpected error while opening PDF '{filename}': {exc}"
+        ) from exc
+
+    if reader.is_encrypted:
+        try:
+            decrypted = reader.decrypt("")
+            if decrypted == 0:
+                raise DocumentProcessingError(
+                    f"PDF '{filename}' is password-protected and cannot be indexed."
+                )
+        except DocumentProcessingError:
+            raise
+        except Exception as exc:
+            raise DocumentProcessingError(
+                f"Failed to decrypt PDF '{filename}'."
+            ) from exc
+
+    total_pages = len(reader.pages)
+    if total_pages == 0:
+        raise DocumentProcessingError(f"PDF '{filename}' contains no pages.")
+
+    extracted_pages: list[tuple[int, str]] = []
+    for page_index, page in enumerate(reader.pages, start=1):
+        try:
+            raw_text = page.extract_text() or ""
+        except Exception as exc:
+            raise DocumentProcessingError(
+                f"Failed extracting text from page {page_index} of '{filename}': {exc}"
+            ) from exc
+
+        cleaned = normalize_whitespace(raw_text)
+        if cleaned:
+            extracted_pages.append((page_index, cleaned))
+
+    if not extracted_pages:
+        raise DocumentProcessingError(
+            f"No readable text was found in '{filename}'. It may be a scanned/image-only PDF."
+        )
+
+    return extracted_pages, total_pages
+
+
+def extract_txt_content(file_bytes: bytes, filename: str) -> str:
+    """Decode plain-text bytes safely with UTF-8 fallback to Latin-1."""
+    try:
+        text = file_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = file_bytes.decode("latin-1")
+        except Exception as exc:
+            raise DocumentProcessingError(
+                f"Unable to decode text file '{filename}'."
+            ) from exc
+
+    cleaned = normalize_whitespace(text)
+    if not cleaned:
+        raise DocumentProcessingError(
+            f"Text file '{filename}' contains no readable text."
+        )
+    return cleaned
+
+
+def split_text_recursively(
+    text: str,
+    chunk_size: int = config.chunk_size,
+    chunk_overlap: int = config.chunk_overlap,
+) -> list[str]:
+    """Split text into overlapping chunks using RecursiveCharacterTextSplitter."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be greater than zero.")
+    if chunk_overlap < 0 or chunk_overlap >= chunk_size:
+        raise ValueError("chunk_overlap must be >= 0 and smaller than chunk_size.")
+
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        separators=["\n\n", "\n", ". ", " ", ""],
+        length_function=len,
+        is_separator_regex=False,
+    )
+    chunks = [chunk.strip() for chunk in splitter.split_text(text)]
+    return [chunk for chunk in chunks if chunk]
+
+
+def process_document(
+    filename: str,
+    file_bytes: bytes,
+    chunk_size: int = config.chunk_size,
+    chunk_overlap: int = config.chunk_overlap,
+    save_to_disk: bool = True,
+) -> ProcessedDocument:
+    """Validate, extract, optionally persist, and recursively chunk an uploaded file."""
+    safe_name = sanitize_filename(filename)
+    is_valid, error_msg = validate_uploaded_file(
+        safe_name,
+        file_bytes,
+        max_file_size_mb=config.max_file_size_mb,
+        allowed_extensions=config.allowed_extensions,
+    )
+    if not is_valid:
+        raise DocumentProcessingError(error_msg)
+
+    ext = Path(safe_name).suffix.lower().lstrip(".")
+    file_hash = compute_sha256(file_bytes)
+    document_id = f"doc_{file_hash[:12]}"
+    uploaded_at = datetime.now(timezone.utc).isoformat()
+
+    if save_to_disk:
+        config.ensure_directories()
+        target_path = (config.uploads_dir / f"{document_id}_{safe_name}").resolve()
+        if str(target_path).startswith(str(config.uploads_dir.resolve())):
+            target_path.write_bytes(file_bytes)
+
+    chunks: list[DocumentChunk] = []
+    seen_ids: set[str] = set()
+    chunk_index = 0
+    page_count: int | None = None
+    total_chars = 0
+
+    if ext == "pdf":
+        pages, page_count = extract_pdf_pages(file_bytes, safe_name)
+        total_chars = sum(len(text) for _, text in pages)
+        logger.info(
+            "[DocumentProcessor] '%s' | Extracted pages: %d/%d | Total characters: %d",
+            safe_name,
+            len(pages),
+            page_count,
+            total_chars,
+        )
+        for page_num, page_text in pages:
+            page_chunks = split_text_recursively(
+                page_text, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+            )
+            for raw_chunk in page_chunks:
+                chunk_text = raw_chunk.strip()
+                if not chunk_text:
+                    continue
+                chunk_id = f"{document_id}_p{page_num}_c{chunk_index}_{uuid.uuid4().hex[:6]}"
+                if chunk_id in seen_ids:
+                    raise DocumentProcessingError(f"Duplicate chunk ID generated: {chunk_id}")
+                seen_ids.add(chunk_id)
+                chunks.append(
+                    DocumentChunk(
+                        chunk_id=chunk_id,
+                        text=chunk_text,
+                        metadata={
+                            "document_id": document_id,
+                            "filename": safe_name,
+                            "file_type": "pdf",
+                            "file_hash": file_hash,
+                            "page": page_num,
+                            "chunk_index": chunk_index,
+                            "uploaded_at": uploaded_at,
+                        },
+                    )
+                )
+                chunk_index += 1
+    else:
+        txt_content = extract_txt_content(file_bytes, safe_name)
+        total_chars = len(txt_content)
+        logger.info(
+            "[DocumentProcessor] '%s' | Extracted pages: 1 | Total characters: %d",
+            safe_name,
+            total_chars,
+        )
+        txt_chunks = split_text_recursively(
+            txt_content, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+        )
+        for raw_chunk in txt_chunks:
+            chunk_text = raw_chunk.strip()
+            if not chunk_text:
+                continue
+            chunk_id = f"{document_id}_c{chunk_index}_{uuid.uuid4().hex[:6]}"
+            if chunk_id in seen_ids:
+                raise DocumentProcessingError(f"Duplicate chunk ID generated: {chunk_id}")
+            seen_ids.add(chunk_id)
+            chunks.append(
+                DocumentChunk(
+                    chunk_id=chunk_id,
+                    text=chunk_text,
+                    metadata={
+                        "document_id": document_id,
+                        "filename": safe_name,
+                        "file_type": "txt",
+                        "file_hash": file_hash,
+                        "page": -1,
+                        "chunk_index": chunk_index,
+                        "uploaded_at": uploaded_at,
+                    },
+                )
+            )
+            chunk_index += 1
+
+    if not chunks:
+        raise DocumentProcessingError(
+            f"No text chunks could be created from '{safe_name}'."
+        )
+
+    logger.info(
+        "[DocumentProcessor] '%s' | Generated chunks: %d",
+        safe_name,
+        len(chunks),
+    )
+
+    return ProcessedDocument(
+        document_id=document_id,
+        filename=safe_name,
+        file_type=ext,
+        file_hash=file_hash,
+        file_size=len(file_bytes),
+        page_count=page_count,
+        chunks=chunks,
+        uploaded_at=uploaded_at,
+    )
+=== END FILE ===
+
+=== FILE: DocuMind-AI/embeddings.py ===
+"""Sentence Transformers embedding service for document chunks and queries."""
+
+from __future__ import annotations
+
+import logging
+import math
+from typing import Sequence
+
+from sentence_transformers import SentenceTransformer
+
+from config import config
+
+logger = logging.getLogger(__name__)
+
+
+class EmbeddingError(Exception):
+    """Raised when loading the model or generating embeddings fails."""
+
+
+class EmbeddingService:
+    """Wraps a single SentenceTransformer model for consistent vector generation."""
+
+    def __init__(self, model_name: str = config.embedding_model) -> None:
+        self.model_name = model_name
+        self._model: SentenceTransformer | None = None
+
+    @property
+    def model(self) -> SentenceTransformer:
+        """Lazily load the embedding model once per instance."""
+        if self._model is None:
+            try:
+                logger.info("[Embeddings] Loading model: %s", self.model_name)
+                self._model = SentenceTransformer(self.model_name)
+            except Exception as exc:
+                raise EmbeddingError(
+                    f"Failed to load embedding model '{self.model_name}': {exc}"
+                ) from exc
+        return self._model
+
+    @staticmethod
+    def _validate_vector(vector: list[float], index: int, expected_dim: int | None) -> int:
+        """Ensure an embedding vector is non-empty, finite, and matches expected dimensionality."""
+        if not vector:
+            raise EmbeddingError(f"Received an empty embedding vector at index {index}.")
+
+        for dim_idx, value in enumerate(vector):
+            if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise EmbeddingError(
+                    f"Non-finite embedding value at chunk index {index}, dim {dim_idx}."
+                )
+
+        dim = len(vector)
+        if expected_dim is not None and dim != expected_dim:
+            raise EmbeddingError(
+                f"Inconsistent embedding dimensions at index {index}: "
+                f"expected {expected_dim}, received {dim}."
+            )
+        return dim
+
+    def embed_documents(
+        self, texts: Sequence[str], batch_size: int = 32
+    ) -> list[list[float]]:
+        """Generate normalized vector embeddings for a batch of document chunks."""
+        if not texts:
+            return []
+
+        cleaned: list[str] = []
+        for idx, text in enumerate(texts):
+            if text is None or not isinstance(text, str):
+                raise EmbeddingError(
+                    f"Invalid chunk at index {idx}: expected str, got {type(text).__name__}."
+                )
+            stripped = text.strip()
+            if not stripped:
+                raise EmbeddingError(
+                    f"One or more document chunks are empty (index {idx})."
+                )
+            cleaned.append(stripped)
+
+        logger.info("[Embeddings] Chunks sent for embedding: %d", len(cleaned))
+
+        try:
+            raw_vectors = self.model.encode(
+                cleaned,
+                batch_size=batch_size,
+                show_progress_bar=False,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+            )
+            vectors = raw_vectors.tolist()
+        except EmbeddingError:
+            raise
+        except Exception as exc:
+            raise EmbeddingError(f"Failed to generate document embeddings: {exc}") from exc
+
+        if len(vectors) != len(cleaned):
+            raise EmbeddingError(
+                f"Embedding response count did not match input batch size "
+                f"(sent {len(cleaned)}, received {len(vectors)})."
+            )
+
+        expected_dim: int | None = None
+        for idx, vec in enumerate(vectors):
+            expected_dim = self._validate_vector(vec, idx, expected_dim)
+
+        logger.info(
+            "[Embeddings] Returned embeddings: %d | Embedding dimensions: %d",
+            len(vectors),
+            expected_dim or 0,
+        )
+        return vectors
+
+    def embed_query(self, query: str) -> list[float]:
+        """Generate a normalized vector embedding for a user search query."""
+        if query is None or not isinstance(query, str) or not query.strip():
+            raise EmbeddingError("Query text cannot be empty.")
+
+        try:
+            raw_vector = self.model.encode(
+                query.strip(),
+                show_progress_bar=False,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+            )
+            vector = raw_vector.tolist()
+        except EmbeddingError:
+            raise
+        except Exception as exc:
+            raise EmbeddingError(f"Failed to generate query embedding: {exc}") from exc
+
+        self._validate_vector(vector, index=0, expected_dim=None)
+        return vector
+=== END FILE ===
+
+=== FILE: DocuMind-AI/rag_pipeline.py ===
+"""End-to-end Retrieval-Augmented Generation (RAG) pipeline using Gemini."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Sequence
+
+from google import genai
+from google.genai import types
+
+from config import config
+from embeddings import EmbeddingService
+from utils.helpers import validate_question
+from vector_store import ChromaVectorStore, RetrievedChunk
+
+SYSTEM_INSTRUCTION = """You are DocuMind AI, a precise, evidence-based document question-answering assistant.
+
+Follow these strict instructions:
+1. Answer ONLY using the retrieved document context provided to you.
+2. Do NOT invent facts, statistics, or external information not present in the context.
+3. If the answer is not available in the uploaded documents, respond EXACTLY with:
+"I couldn't find this information in the uploaded documents."
+4. Never pretend unsupported information appears in a document.
+5. Clearly distinguish between information explicitly stated in the documents and any uncertainty or partial coverage.
+6. Cite source filenames and page numbers whenever available (e.g., report.pdf, p. 4)."""
+
+
+class RAGPipelineError(Exception):
+    """Raised when RAG retrieval or Gemini generation fails."""
+
+
+@dataclass(frozen=True)
+class RAGResponse:
+    """Final grounded answer paired with supporting source chunks."""
+
+    answer: str
+    sources: list[RetrievedChunk]
+    not_found: bool
+
+
+class RAGPipeline:
+    """Orchestrates query embedding, ChromaDB retrieval, and Gemini generation."""
+
+    def __init__(
+        self,
+        embedding_service: EmbeddingService,
+        vector_store: ChromaVectorStore,
+        api_key: str | None = None,
+        model_name: str = config.gemini_model,
+    ) -> None:
+        self.embedding_service = embedding_service
+        self.vector_store = vector_store
+        self.model_name = model_name
+        self._api_key = (api_key if api_key is not None else config.gemini_api_key).strip()
+        self._client: genai.Client | None = None
+
+    def _get_client(self) -> genai.Client:
+        """Initialize the modern google-genai client lazily."""
+        if not self._api_key or self._api_key == "your_gemini_api_key_here":
+            raise RAGPipelineError(
+                "Missing GEMINI_API_KEY. Please configure it in your .env file."
+            )
+        if self._client is None:
+            self._client = genai.Client(api_key=self._api_key)
+        return self._client
+
+    def build_prompt(
+        self,
+        question: str,
+        contexts: Sequence[RetrievedChunk],
+        chat_history: Sequence[dict[str, str]] | None = None,
+    ) -> str:
+        """Build a context-grounded prompt from retrieved chunks and recent history."""
+        formatted_blocks: list[str] = []
+        for idx, chunk in enumerate(contexts, start=1):
+            page_label = f" | Page {chunk.page}" if chunk.page is not None else ""
+            formatted_blocks.append(
+                f"[Source {idx}: {chunk.filename}{page_label} | Chunk {chunk.chunk_index + 1} | Similarity {chunk.score:.3f}]\n"
+                f"{chunk.text}"
+            )
+
+        context_section = "\n\n---\n\n".join(formatted_blocks)
+
+        history_lines: list[str] = []
+        if chat_history:
+            for msg in list(chat_history)[-6:]:
+                role = "User" if msg.get("role") == "user" else "Assistant"
+                content = msg.get("content", "").strip()
+                if content:
+                    history_lines.append(f"{role}: {content}")
+
+        parts: list[str] = []
+        if history_lines:
+            parts.append("Recent Conversation:\n" + "\n".join(history_lines))
+        parts.append("Retrieved Document Context:\n" + context_section)
+        parts.append("User Question:\n" + question.strip())
+        parts.append(
+            "Provide a clear, concise answer strictly based on the Retrieved Document Context above."
+        )
+        return "\n\n".join(parts)
+
+    def retrieve(
+        self,
+        question: str,
+        top_k: int = config.default_top_k,
+        document_id: str | None = None,
+    ) -> list[RetrievedChunk]:
+        """Embed the question and retrieve top-K chunks from ChromaDB."""
+        query_vector = self.embedding_service.embed_query(question)
+        return self.vector_store.similarity_search(
+            query_embedding=query_vector,
+            top_k=top_k,
+            document_id=document_id,
+        )
+
+    def answer_question(
+        self,
+        question: str,
+        top_k: int = config.default_top_k,
+        chat_history: Sequence[dict[str, str]] | None = None,
+        document_id: str | None = None,
+    ) -> RAGResponse:
+        """Run the full RAG workflow: validate, retrieve, prompt Gemini, and return citations."""
+        is_valid, error_msg = validate_question(question)
+        if not is_valid:
+            raise RAGPipelineError(error_msg)
+
+        if self.vector_store.count_chunks() == 0:
+            raise RAGPipelineError(
+                "No documents are indexed yet. Upload at least one PDF or TXT file first."
+            )
+
+        retrieved = self.retrieve(question, top_k=top_k, document_id=document_id)
+        if not retrieved:
+            return RAGResponse(
+                answer=config.not_found_message,
+                sources=[],
+                not_found=True,
+            )
+
+        client = self._get_client()
+        prompt = self.build_prompt(question, retrieved, chat_history=chat_history)
+
+        try:
+            response = client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    temperature=0.2,
+                ),
+            )
+            answer_text = (response.text or "").strip()
+        except Exception as exc:
+            raise RAGPipelineError(
+                f"Gemini API request failed: {exc}"
+            ) from exc
+
+        if not answer_text:
+            raise RAGPipelineError("Gemini returned an empty response. Please try again.")
+
+        not_found = config.not_found_message.lower() in answer_text.lower()
+        return RAGResponse(
+            answer=answer_text,
+            sources=retrieved,
+            not_found=not_found,
+        )
+=== END FILE ===
+
+=== FILE: DocuMind-AI/vector_store.py ===
+"""Persistent ChromaDB vector store for document chunks and semantic search."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import chromadb
+from chromadb.api.models.Collection import Collection
+
+from config import config
+from document_processor import DocumentChunk, ProcessedDocument
+
+logger = logging.getLogger(__name__)
+
+
+class VectorStoreError(Exception):
+    """Raised when ChromaDB operations fail."""
+
+
+@dataclass(frozen=True)
+class RetrievedChunk:
+    """Single chunk returned from semantic similarity search."""
+
+    chunk_id: str
+    text: str
+    filename: str
+    page: int | None
+    chunk_index: int
+    score: float
+    document_id: str
+
+
+@dataclass(frozen=True)
+class IndexedDocumentSummary:
+    """Summary of an indexed document stored in ChromaDB."""
+
+    document_id: str
+    filename: str
+    file_type: str
+    file_hash: str
+    chunk_count: int
+    uploaded_at: str
+
+
+class ChromaVectorStore:
+    """Manages persistent ChromaDB storage, deduplication, retrieval, and cleanup."""
+
+    def __init__(
+        self,
+        persist_directory: str | Path = config.chroma_dir,
+        collection_name: str = config.collection_name,
+    ) -> None:
+        self.persist_directory = Path(persist_directory)
+        self.collection_name = collection_name
+        self.persist_directory.mkdir(parents=True, exist_ok=True)
+
+        try:
+            self._client = chromadb.PersistentClient(path=str(self.persist_directory))
+            # embedding_function=None ensures ChromaDB never invokes a conflicting
+            # default embedder; embeddings are passed explicitly from EmbeddingService.
+            self._collection: Collection = self._client.get_or_create_collection(
+                name=self.collection_name,
+                embedding_function=None,
+                metadata={"hnsw:space": "cosine"},
+            )
+        except Exception as exc:
+            raise VectorStoreError(f"Failed to initialize ChromaDB: {exc}") from exc
+
+    @staticmethod
+    def _validate_insertion_payload(
+        chunks: list[DocumentChunk],
+        ids: list[str],
+        texts: list[str],
+        metadatas: list[dict[str, Any]],
+        embeddings: list[list[float]],
+        label: str,
+    ) -> int:
+        """Strictly verify alignment and vector dimensions before ChromaDB insertion."""
+        if not (len(chunks) == len(embeddings) == len(ids) == len(metadatas) == len(texts)):
+            logger.error(
+                "[VectorStore] Count mismatch for '%s': chunks=%d, embeddings=%d, ids=%d, texts=%d, metadata=%d",
+                label,
+                len(chunks),
+                len(embeddings),
+                len(ids),
+                len(texts),
+                len(metadatas),
+            )
+            raise VectorStoreError(
+                f"Insertion count mismatch for '{label}': "
+                f"chunks={len(chunks)}, embeddings={len(embeddings)}, "
+                f"ids={len(ids)}, texts={len(texts)}, metadata={len(metadatas)}."
+            )
+
+        if len(ids) != len(set(ids)):
+            raise VectorStoreError(f"Duplicate chunk IDs detected before inserting '{label}'.")
+
+        expected_dim: int | None = None
+        for idx, vec in enumerate(embeddings):
+            if not vec:
+                raise VectorStoreError(f"Empty embedding vector at index {idx} for '{label}'.")
+            if expected_dim is None:
+                expected_dim = len(vec)
+            elif len(vec) != expected_dim:
+                raise VectorStoreError(
+                    f"Embedding dimension mismatch for '{label}' at index {idx}: "
+                    f"expected {expected_dim}, got {len(vec)}."
+                )
+
+        return expected_dim or 0
+
+    def _insert_in_batches(
+        self,
+        ids: list[str],
+        texts: list[str],
+        metadatas: list[dict[str, Any]],
+        embeddings: list[list[float]],
+        batch_size: int = 100,
+    ) -> int:
+        """Insert aligned records safely into ChromaDB in batches."""
+        inserted = 0
+        for start in range(0, len(ids), batch_size):
+            end = start + batch_size
+            self._collection.add(
+                ids=ids[start:end],
+                embeddings=embeddings[start:end],
+                documents=texts[start:end],
+                metadatas=metadatas[start:end],
+            )
+            inserted += len(ids[start:end])
+        return inserted
+
+    def document_exists(self, file_hash: str) -> bool:
+        """Return True if a document with the same SHA-256 content hash is indexed."""
+        try:
+            existing = self._collection.get(
+                where={"file_hash": file_hash},
+                limit=1,
+                include=["metadatas"],
+            )
+            return bool(existing.get("ids"))
+        except Exception as exc:
+            raise VectorStoreError(f"Failed to check duplicate document: {exc}") from exc
+
+    def add_document(
+        self,
+        document: ProcessedDocument,
+        embeddings: list[list[float]],
+    ) -> int:
+        """Insert document chunks and precomputed embeddings into ChromaDB."""
+        if self.document_exists(document.file_hash):
+            return 0
+
+        ids = [chunk.chunk_id for chunk in document.chunks]
+        texts = [chunk.text for chunk in document.chunks]
+        metadatas = [dict(chunk.metadata) for chunk in document.chunks]
+
+        dim = self._validate_insertion_payload(
+            chunks=document.chunks,
+            ids=ids,
+            texts=texts,
+            metadatas=metadatas,
+            embeddings=embeddings,
+            label=document.filename,
+        )
+
+        try:
+            inserted = self._insert_in_batches(ids, texts, metadatas, embeddings)
+            logger.info(
+                "[VectorStore] Inserted '%s' | Records inserted: %d | Embedding dimensions: %d",
+                document.filename,
+                inserted,
+                dim,
+            )
+            return inserted
+        except Exception as exc:
+            raise VectorStoreError(
+                f"Failed to store chunks for '{document.filename}': {exc}"
+            ) from exc
+
+    def add_chunks(
+        self,
+        chunks: list[DocumentChunk],
+        embeddings: list[list[float]],
+    ) -> int:
+        """Low-level helper to insert chunk records with embeddings."""
+        if not chunks:
+            return 0
+
+        ids = [c.chunk_id for c in chunks]
+        texts = [c.text for c in chunks]
+        metadatas = [dict(c.metadata) for c in chunks]
+
+        dim = self._validate_insertion_payload(
+            chunks=chunks,
+            ids=ids,
+            texts=texts,
+            metadatas=metadatas,
+            embeddings=embeddings,
+            label="batch",
+        )
+
+        try:
+            inserted = self._insert_in_batches(ids, texts, metadatas, embeddings)
+            logger.info(
+                "[VectorStore] Inserted batch | Records inserted: %d | Embedding dimensions: %d",
+                inserted,
+                dim,
+            )
+            return inserted
+        except Exception as exc:
+            raise VectorStoreError(f"Failed to add chunks to ChromaDB: {exc}") from exc
+
+    def similarity_search(
+        self,
+        query_embedding: list[float],
+        top_k: int = config.default_top_k,
+        document_id: str | None = None,
+    ) -> list[RetrievedChunk]:
+        """Search ChromaDB for the top-K most semantically similar chunks."""
+        total = self.count_chunks()
+        if total == 0:
+            return []
+
+        n_results = max(1, min(int(top_k), total))
+        where_filter = {"document_id": document_id} if document_id else None
+
+        try:
+            results = self._collection.query(
+                query_embeddings=[query_embedding],
+                n_results=n_results,
+                where=where_filter,
+                include=["documents", "metadatas", "distances"],
+            )
+        except Exception as exc:
+            raise VectorStoreError(f"Vector similarity search failed: {exc}") from exc
+
+        ids = (results.get("ids") or [[]])[0]
+        docs = (results.get("documents") or [[]])[0]
+        metas = (results.get("metadatas") or [[]])[0]
+        distances = (results.get("distances") or [[]])[0]
+
+        retrieved: list[RetrievedChunk] = []
+        for idx, chunk_id in enumerate(ids):
+            meta = metas[idx] if idx < len(metas) and metas[idx] else {}
+            distance = float(distances[idx]) if idx < len(distances) else 1.0
+            # Cosine distance -> cosine similarity bounded to [0, 1]
+            similarity = max(0.0, min(1.0, 1.0 - distance))
+            raw_page = meta.get("page", -1)
+            page_num = int(raw_page) if isinstance(raw_page, (int, float)) and raw_page > 0 else None
+
+            retrieved.append(
+                RetrievedChunk(
+                    chunk_id=str(chunk_id),
+                    text=str(docs[idx]) if idx < len(docs) else "",
+                    filename=str(meta.get("filename", "Unknown")),
+                    page=page_num,
+                    chunk_index=int(meta.get("chunk_index", idx)),
+                    score=round(similarity, 4),
+                    document_id=str(meta.get("document_id", "")),
+                )
+            )
+
+        return retrieved
+
+    def list_documents(self) -> list[IndexedDocumentSummary]:
+        """Return aggregated metadata for every indexed document."""
+        try:
+            payload = self._collection.get(include=["metadatas"])
+        except Exception as exc:
+            raise VectorStoreError(f"Failed to list indexed documents: {exc}") from exc
+
+        metadatas = payload.get("metadatas") or []
+        grouped: dict[str, dict[str, Any]] = {}
+
+        for meta in metadatas:
+            if not meta:
+                continue
+            doc_id = str(meta.get("document_id", ""))
+            if not doc_id:
+                continue
+            if doc_id not in grouped:
+                grouped[doc_id] = {
+                    "document_id": doc_id,
+                    "filename": str(meta.get("filename", "Unknown")),
+                    "file_type": str(meta.get("file_type", "txt")),
+                    "file_hash": str(meta.get("file_hash", "")),
+                    "chunk_count": 0,
+                    "uploaded_at": str(meta.get("uploaded_at", "")),
+                }
+            grouped[doc_id]["chunk_count"] += 1
+
+        summaries = [IndexedDocumentSummary(**entry) for entry in grouped.values()]
+        summaries.sort(key=lambda item: item.uploaded_at, reverse=True)
+        return summaries
+
+    def count_chunks(self) -> int:
+        """Return total number of stored vector chunks."""
+        try:
+            return int(self._collection.count())
+        except Exception as exc:
+            raise VectorStoreError(f"Failed to count chunks: {exc}") from exc
+
+    def delete_document(self, document_id: str) -> int:
+        """Delete a document and all of its associated chunks from ChromaDB."""
+        if not document_id:
+            return 0
+        try:
+            existing = self._collection.get(
+                where={"document_id": document_id},
+                include=[],
+            )
+            ids = existing.get("ids") or []
+            if not ids:
+                return 0
+            self._collection.delete(where={"document_id": document_id})
+            return len(ids)
+        except Exception as exc:
+            raise VectorStoreError(
+                f"Failed to delete document '{document_id}': {exc}"
+            ) from exc
+
+    def clear_all(self) -> None:
+        """Remove all documents and chunks from the ChromaDB collection."""
+        try:
+            self._client.delete_collection(name=self.collection_name)
+            self._collection = self._client.get_or_create_collection(
+                name=self.collection_name,
+                embedding_function=None,
+                metadata={"hnsw:space": "cosine"},
+            )
+        except Exception as exc:
+            raise VectorStoreError(f"Failed to clear vector database: {exc}") from exc
+=== END FILE ===
+
+=== FILE: DocuMind-AI/requirements.txt ===
+streamlit>=1.41.0,<2.0.0
+google-genai>=1.0.0,<2.0.0
+chromadb>=0.5.20,<1.0.0
+sentence-transformers>=3.3.0,<4.0.0
+pypdf>=5.1.0,<6.0.0
+langchain-text-splitters>=0.3.2,<1.0.0
+python-dotenv>=1.0.1,<2.0.0
+pytest>=8.3.0,<9.0.0
+=== END FILE ===
+
+=== FILE: DocuMind-AI/README.md ===
+# DocuMind AI – Intelligent Document Assistant
+
+An AI-powered Document Question-Answering assistant built with **Retrieval-Augmented Generation (RAG)**, **Sentence Transformer vector embeddings**, **ChromaDB**, **Streamlit**, and the modern **Google GenAI SDK (`google-genai`)**.
+
+Upload PDF and TXT documents, index their content into persistent local vector storage, and ask natural-language questions grounded strictly in your uploaded sources with expandable citations.
+
+---
+
+## Features
+
+- **Multi-Document Ingestion**: Upload multiple PDF and TXT files with type, header, size, and empty-file validation.
+- **Recursive Text Chunking**: Splits documents with `RecursiveCharacterTextSplitter` (default `1000` characters, `200` overlap) while preserving filename, page number, and unique chunk IDs.
+- **Semantic Vector Embeddings**: Generates normalized embeddings locally using `sentence-transformers/all-MiniLM-L6-v2`.
+- **Persistent ChromaDB Vector Store**: Stores vectors on disk in `chroma_db/`, prevents duplicate indexing via SHA-256 content hashes, and supports per-document deletion or full collection clearing.
+- **Grounded RAG Pipeline**: Retrieves top-K chunks (default `4`), builds a grounded prompt, and queries `gemini-2.5-flash` via the official `google-genai` SDK.
+- **Strict Hallucination Guardrail**: Responds with `"I couldn't find this information in the uploaded documents."` whenever context does not support the answer.
+- **Expandable Source References**: Every answer displays source filename, page number, similarity score, and retrieved passage text.
+- **Interactive Dark-Themed UI**: Session chat history, clear-chat button (without clearing indexed documents), indexing progress bar, and retrieval controls.
+
+---
+
+## Technology Stack
+
+| Component | Technology |
+| --- | --- |
+| Language | Python 3.11+ |
+| Web Interface | Streamlit |
+| LLM SDK & Model | `google-genai` (`gemini-2.5-flash`) |
+| Vector Database | ChromaDB (persistent local storage) |
+| Embeddings | `sentence-transformers/all-MiniLM-L6-v2` |
+| PDF Extraction | `pypdf` |
+| Text Chunking | `langchain-text-splitters` |
+| Configuration | `python-dotenv` |
+| Testing | `pytest` |
+
+---
+
+## Project Architecture
+
+```text
+DocuMind-AI/
+├── app.py                     # Streamlit UI and session management
+├── config.py                  # Environment configuration and paths
+├── document_processor.py      # PDF/TXT extraction and recursive chunking
+├── embeddings.py              # Sentence Transformer embedding wrapper
+├── vector_store.py            # ChromaDB persistence, dedup, search, delete
+├── rag_pipeline.py            # Retrieval + Gemini grounded generation
+├── requirements.txt           # Pinned compatible dependencies
+├── .env.example               # API key and model config template
+├── .gitignore                 # Excludes .env, uploads, and chroma_db
+├── README.md                  # Documentation and PowerShell guide
+├── data/
+│   └── uploads/               # Stored copies of uploaded files
+├── chroma_db/                 # Persistent ChromaDB vector store
+├── utils/
+│   ├── __init__.py
+│   └── helpers.py             # Validation, sanitization, SHA-256 hashing
+└── tests/
+    ├── test_document_processor.py
+    ├── test_embeddings.py
+    ├── test_vector_store.py
+    └── test_rag_pipeline.py
+```
+
+---
+
+## Installation & Setup (Windows PowerShell)
+
+### 1. Create and enter the project directory
+
+```powershell
+mkdir DocuMind-AI
+cd DocuMind-AI
+```
+
+### 2. Create and activate a Python virtual environment
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+> If PowerShell blocks activation, run:
+> `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`
+
+### 3. Upgrade pip and install dependencies
+
+```powershell
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+### 4. Configure your Gemini API key
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
+```
+
+Replace `your_gemini_api_key_here` with your real Gemini API key:
+
+```env
+GEMINI_API_KEY=your_actual_api_key_here
+```
+
+### 5. Run the application
+
+```powershell
+streamlit run app.py
+```
+
+Open the local URL printed by Streamlit (typically `http://localhost:8501`).
+
+---
+
+## How to Use
+
+1. Open the left sidebar under **Document Library**.
+2. Drag and drop one or more `.pdf` or `.txt` files.
+3. Click **Process & Index Documents** and wait for the indexing progress bar to finish.
+4. Type any question in the chat input at the bottom of the main window.
+5. Expand **Source References** below any response to verify the exact filename, page number, similarity score, and retrieved passage.
+6. Use **Remove** next to any document to delete it and its vector chunks, or **Clear All Documents** to reset the index.
+7. Click **Clear Chat** to reset conversation history without losing indexed documents.
+
+---
+
+## Running Tests
+
+Execute the automated test suite (external Gemini calls are mocked):
+
+```powershell
+pytest -v
+```
+
+---
+
+## Troubleshooting
+
+| Issue | Solution |
+| --- | --- |
+| `Missing GEMINI_API_KEY` | Confirm `.env` exists in the project root and contains a valid `GEMINI_API_KEY`. |
+| `No readable text was found` on PDF | The PDF may be scanned/image-only. Run OCR first or upload a text-selectable PDF. |
+| Slow first startup | The first run downloads `all-MiniLM-L6-v2` (~90 MB). Subsequent runs load from local cache. |
+| PowerShell script execution disabled | Run `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser`. |
+| `chromadb` SQLite or build error on Windows | Ensure Python 3.11 or 3.12 (64-bit) is installed and Visual C++ Build Tools are available if compiling wheels. |
+=== END FILE ===
+
+=== FILE: DocuMind-AI/.env.example ===
+# Copy this file to .env and replace with your actual Gemini API key.
+GEMINI_API_KEY=your_gemini_api_key_here
+
+# Optional overrides
+GEMINI_MODEL=gemini-2.5-flash
+EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
+CHUNK_SIZE=1000
+CHUNK_OVERLAP=200
+TOP_K_RESULTS=4
+MAX_FILE_SIZE_MB=15
+CHROMA_COLLECTION=documind_chunks
+=== END FILE ===
+
+=== FILE: DocuMind-AI/.gitignore ===
+# Environment & secrets
+.env
+*.env.local
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Uploaded private documents & local vector database
+data/uploads/*
+!data/uploads/.gitkeep
+chroma_db/*
+!chroma_db/.gitkeep
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+=== END FILE ===
+
+=== FILE: DocuMind-AI/test_document_processor.py ===
+"""Unit tests for PDF/TXT extraction and recursive text chunking."""
+
+from __future__ import annotations
+
+import pytest
+
+from document_processor import (
+    DocumentProcessingError,
+    extract_txt_content,
+    process_document,
+    split_text_recursively,
+)
+
+
+def test_extract_txt_content_normalizes_whitespace() -> None:
+    raw = b"Hello world.\r\n\r\n\r\nThis is   a test.\x00"
+    result = extract_txt_content(raw, "sample.txt")
+    assert "Hello world." in result
+    assert "This is   a test." in result
+    assert "\x00" not in result
+
+
+def test_extract_txt_content_rejects_blank_file() -> None:
+    with pytest.raises(DocumentProcessingError):
+        extract_txt_content(b"   \n\t  ", "empty.txt")
+
+
+def test_split_text_recursively_respects_chunk_bounds() -> None:
+    paragraph = "Retrieval-Augmented Generation grounds responses in uploaded documents. "
+    long_text = (paragraph * 40).strip()
+    chunks = split_text_recursively(long_text, chunk_size=300, chunk_overlap=50)
+
+    assert len(chunks) > 2
+    assert all(len(chunk) <= 300 for chunk in chunks)
+
+
+def test_split_text_recursively_validates_overlap() -> None:
+    with pytest.raises(ValueError):
+        split_text_recursively("Short text", chunk_size=100, chunk_overlap=100)
+
+
+def test_process_txt_document_preserves_metadata() -> None:
+    content = (
+        "Section 1: Overview.\n\n"
+        + ("DocuMind AI uses ChromaDB for persistent vector storage. " * 25)
+    ).encode("utf-8")
+
+    doc = process_document(
+        filename="overview.txt",
+        file_bytes=content,
+        chunk_size=350,
+        chunk_overlap=50,
+        save_to_disk=False,
+    )
+
+    assert doc.filename == "overview.txt"
+    assert doc.file_type == "txt"
+    assert len(doc.chunks) >= 2
+    assert all(c.metadata["filename"] == "overview.txt" for c in doc.chunks)
+    assert all(c.metadata["file_hash"] == doc.file_hash for c in doc.chunks)
+    assert len({c.chunk_id for c in doc.chunks}) == len(doc.chunks)
+
+
+def test_process_document_rejects_unsupported_extension() -> None:
+    with pytest.raises(DocumentProcessingError, match="Unsupported file type"):
+        process_document(
+            filename="notes.docx",
+            file_bytes=b"binary content",
+            save_to_disk=False,
+        )
+
+
+def test_process_document_rejects_invalid_pdf_header() -> None:
+    with pytest.raises(DocumentProcessingError, match="invalid header"):
+        process_document(
+            filename="broken.pdf",
+            file_bytes=b"NOT_A_PDF",
+            save_to_disk=False,
+        )
+=== END FILE ===
+
+=== FILE: DocuMind-AI/test_embeddings.py ===
+"""Unit tests for the Sentence Transformers embedding wrapper."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from embeddings import EmbeddingError, EmbeddingService
+
+
+def test_embed_documents_returns_vectors() -> None:
+    service = EmbeddingService(model_name="mock-model")
+    fake_model = MagicMock()
+    fake_model.encode.return_value = np.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]])
+    service._model = fake_model
+
+    vectors = service.embed_documents(["first chunk", "second chunk"])
+
+    assert len(vectors) == 2
+    assert len(vectors[0]) == 3
+    fake_model.encode.assert_called_once()
+
+
+def test_embed_documents_rejects_empty_chunk() -> None:
+    service = EmbeddingService(model_name="mock-model")
+    with pytest.raises(EmbeddingError):
+        service.embed_documents(["valid text", "   "])
+
+
+def test_embed_query_returns_single_vector() -> None:
+    service = EmbeddingService(model_name="mock-model")
+    fake_model = MagicMock()
+    fake_model.encode.return_value = np.array([0.5, 0.5, 0.5])
+    service._model = fake_model
+
+    vector = service.embed_query("What is RAG?")
+
+    assert vector == [0.5, 0.5, 0.5]
+    fake_model.encode.assert_called_once()
+
+
+def test_embed_query_rejects_blank_input() -> None:
+    service = EmbeddingService(model_name="mock-model")
+    with pytest.raises(EmbeddingError):
+        service.embed_query("   ")
+=== END FILE ===
+
+=== FILE: DocuMind-AI/test_rag_pipeline.py ===
+"""Unit tests for the RAG pipeline using mocked Gemini API calls."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from config import config
+from rag_pipeline import RAGPipeline, RAGPipelineError
+from vector_store import RetrievedChunk
+
+
+def _sample_chunk() -> RetrievedChunk:
+    return RetrievedChunk(
+        chunk_id="doc1_p2_c0",
+        text="The warranty period is 24 months from the purchase date.",
+        filename="manual.pdf",
+        page=2,
+        chunk_index=0,
+        score=0.92,
+        document_id="doc1",
+    )
+
+
+def test_answer_question_returns_grounded_response_with_sources() -> None:
+    embedder = MagicMock()
+    embedder.embed_query.return_value = [0.1, 0.2, 0.3]
+
+    store = MagicMock()
+    store.count_chunks.return_value = 1
+    store.similarity_search.return_value = [_sample_chunk()]
+
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = "The warranty lasts 24 months (manual.pdf, p. 2)."
+    mock_client.models.generate_content.return_value = mock_response
+
+    pipeline = RAGPipeline(
+        embedding_service=embedder,
+        vector_store=store,
+        api_key="test-key",
+    )
+    pipeline._client = mock_client
+
+    result = pipeline.answer_question("How long is the warranty?", top_k=4)
+
+    assert "24 months" in result.answer
+    assert result.not_found is False
+    assert len(result.sources) == 1
+    assert result.sources[0].filename == "manual.pdf"
+    assert result.sources[0].page == 2
+
+
+def test_answer_question_handles_unsupported_question() -> None:
+    embedder = MagicMock()
+    embedder.embed_query.return_value = [0.1, 0.2, 0.3]
+
+    store = MagicMock()
+    store.count_chunks.return_value = 1
+    store.similarity_search.return_value = [_sample_chunk()]
+
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = config.not_found_message
+    mock_client.models.generate_content.return_value = mock_response
+
+    pipeline = RAGPipeline(
+        embedding_service=embedder,
+        vector_store=store,
+        api_key="test-key",
+    )
+    pipeline._client = mock_client
+
+    result = pipeline.answer_question("What is the CEO's favorite color?")
+
+    assert result.answer == config.not_found_message
+    assert result.not_found is True
+
+
+def test_answer_question_rejects_empty_store() -> None:
+    embedder = MagicMock()
+    store = MagicMock()
+    store.count_chunks.return_value = 0
+
+    pipeline = RAGPipeline(
+        embedding_service=embedder,
+        vector_store=store,
+        api_key="test-key",
+    )
+
+    with pytest.raises(RAGPipelineError, match="No documents are indexed"):
+        pipeline.answer_question("Summarize the report")
+
+
+def test_answer_question_rejects_blank_question() -> None:
+    embedder = MagicMock()
+    store = MagicMock()
+
+    pipeline = RAGPipeline(
+        embedding_service=embedder,
+        vector_store=store,
+        api_key="test-key",
+    )
+
+    with pytest.raises(RAGPipelineError, match="Please enter a question"):
+        pipeline.answer_question("   ")
+=== END FILE ===
+
+=== FILE: DocuMind-AI/test_vector_store.py ===
+"""Unit tests for persistent ChromaDB storage, deduplication, and deletion."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from document_processor import process_document
+from vector_store import ChromaVectorStore
+
+
+def _make_store(tmp_path: Path) -> ChromaVectorStore:
+    return ChromaVectorStore(
+        persist_directory=tmp_path / "chroma_test",
+        collection_name="test_collection",
+    )
+
+
+def test_add_search_deduplicate_and_delete(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    doc = process_document(
+        filename="policy.txt",
+        file_bytes=b"Employees receive 20 paid vacation days per calendar year.",
+        chunk_size=500,
+        chunk_overlap=50,
+        save_to_disk=False,
+    )
+    embeddings = [[1.0, 0.0, 0.0]]
+
+    inserted = store.add_document(doc, embeddings)
+    assert inserted == 1
+    assert store.count_chunks() == 1
+    assert store.document_exists(doc.file_hash) is True
+
+    # Duplicate content must be skipped
+    duplicate_inserted = store.add_document(doc, embeddings)
+    assert duplicate_inserted == 0
+    assert store.count_chunks() == 1
+
+    # Semantic search retrieves the indexed chunk
+    matches = store.similarity_search([0.99, 0.01, 0.0], top_k=2)
+    assert len(matches) == 1
+    assert matches[0].filename == "policy.txt"
+    assert matches[0].score > 0.9
+
+    # Delete removes both document and chunks
+    removed = store.delete_document(doc.document_id)
+    assert removed == 1
+    assert store.count_chunks() == 0
+    assert store.list_documents() == []
+
+
+def test_clear_all_removes_multiple_documents(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    doc_a = process_document(
+        "a.txt", b"Alpha document text.", save_to_disk=False
+    )
+    doc_b = process_document(
+        "b.txt", b"Beta document text.", save_to_disk=False
+    )
+
+    store.add_document(doc_a, [[1.0, 0.0, 0.0]])
+    store.add_document(doc_b, [[0.0, 1.0, 0.0]])
+    assert store.count_chunks() == 2
+    assert len(store.list_documents()) == 2
+
+    store.clear_all()
+    assert store.count_chunks() == 0
+    assert store.list_documents() == []
+=== END FILE ===
+
+=== FILE: DocuMind-AI/helpers.py ===
+"""Validation, hashing, and formatting utilities for DocuMind AI."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+from typing import Iterable
+
+
+def sanitize_filename(filename: str) -> str:
+    """Strip directory components and replace unsafe characters in filenames."""
+    base = Path(filename or "document.txt").name
+    cleaned = re.sub(r"[^\w.\- ()]", "_", base).strip()
+    return cleaned or "document.txt"
+
+
+def compute_sha256(content: bytes) -> str:
+    """Compute a SHA-256 hex digest for deduplicating uploaded documents."""
+    return hashlib.sha256(content).hexdigest()
+
+
+def is_allowed_extension(
+    filename: str, allowed_extensions: Iterable[str] = (".pdf", ".txt")
+) -> bool:
+    """Check whether a filename ends with a supported extension."""
+    ext = Path(filename).suffix.lower()
+    return ext in {item.lower() for item in allowed_extensions}
+
+
+def validate_uploaded_file(
+    filename: str,
+    file_bytes: bytes,
+    max_file_size_mb: int = 15,
+    allowed_extensions: Iterable[str] = (".pdf", ".txt"),
+) -> tuple[bool, str]:
+    """Validate uploaded file extension, non-empty body, and size limits."""
+    if not filename or not filename.strip():
+        return False, "Filename is missing."
+
+    if not is_allowed_extension(filename, allowed_extensions):
+        allowed_str = ", ".join(allowed_extensions)
+        return False, f"Unsupported file type. Allowed formats: {allowed_str}."
+
+    if not file_bytes:
+        return False, f"'{filename}' is empty and cannot be indexed."
+
+    max_bytes = max_file_size_mb * 1024 * 1024
+    if len(file_bytes) > max_bytes:
+        return (
+            False,
+            f"'{filename}' exceeds the maximum allowed size of {max_file_size_mb} MB.",
+        )
+
+    ext = Path(filename).suffix.lower()
+    if ext == ".pdf" and not file_bytes.startswith(b"%PDF-"):
+        return False, f"'{filename}' is not a valid PDF document (invalid header)."
+
+    return True, ""
+
+
+def normalize_whitespace(text: str) -> str:
+    """Clean extracted document text while keeping paragraph boundaries."""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def format_file_size(num_bytes: int) -> str:
+    """Format byte size into a compact human-readable label."""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.2f} MB"
+
+
+def validate_question(question: str, max_length: int = 2000) -> tuple[bool, str]:
+    """Ensure a user question is non-empty and within length limits."""
+    if not question or not question.strip():
+        return False, "Please enter a question before submitting."
+    if len(question.strip()) > max_length:
+        return False, f"Questions must be {max_length} characters or fewer."
+    return True, ""
+=== END FILE ===
+
+=== FILE: DocuMind-AI/__init__.py ===
+"""Utility helpers package for DocuMind AI."""
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/.env.example ===
+# Google Gemini API key (obtain from Google AI Studio)
+GEMINI_API_KEY=your_gemini_api_key_here
+
+# Optional: override the Gemini model name
+GEMINI_MODEL=gemini-helium
+
+# Optional: maximum allowed characters per submitted document
+MAX_DOCUMENT_CHARS=25000
+
+# Optional: bounded retries when Pydantic schema validation fails (0-2)
+MAX_VALIDATION_RETRIES=1
+
+# Optional: Flask runtime settings
+FLASK_DEBUG=false
+PORT=5000
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/.gitignore ===
+# Environment & Secrets
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/README.md ===
+# Structured LLM JSON Extractor
+
+An AI-powered document information extraction system that converts unstructured **invoice** and **resume** text into strictly validated, machine-readable JSON using the **Google Gemini API** (`google-genai`), **few-shot prompting**, **Pydantic v2**, and **Flask**.
+
+---
+
+## 1. Project Overview
+
+Modern business workflows receive invoices, receipts, and candidate resumes in wildly inconsistent plain-text layouts. This application separates prompt engineering, Gemini API integration, schema validation, and web presentation into clean Python modules so every output is guaranteed to conform to a strict contract before being displayed or downloaded.
+
+## 2. Problem Statement
+
+Large Language Models can summarize text effortlessly, yet naive prompting often produces Markdown fences, extra commentary, inconsistent field names, fabricated values, or wrong data types (`"120.50"` instead of `120.5`). Downstream databases and APIs require deterministic, strictly validated JSON.
+
+## 3. Objectives
+
+- Extract structured JSON from unstructured invoice and resume documents using the official `google-genai` SDK.
+- Improve extraction consistency using parameterized prompt templates with realistic few-shot examples.
+- Enforce strict Pydantic v2 validation (`extra="forbid"`, type checks, email/URL validation).
+- Never invent missing facts—represent absent scalar fields as `null` and absent lists as `[]`.
+- Handle API, quota, network, JSON parsing, and schema validation failures gracefully.
+
+## 4. Features
+
+- Supports **Invoice Extraction** (`Invoice` + `InvoiceItem`) and **Resume Extraction** (`Resume` + `Education` + `WorkExperience` + `Project`).
+- Two realistic few-shot examples per category embedded in parameterized prompt templates.
+- Official `google-genai` SDK with JSON response configuration and bounded retry-on-validation-error.
+- Responsive dark-blue and white Flask dashboard with sample loaders, character limit counter, loading state, status indicator, copy button, and validated JSON download (`extracted_invoice.json` / `extracted_resume.json`).
+- Pytest test suite using mocked Gemini responses (zero API credits required).
+
+## 5. Technologies Used
+
+- Python 3.10+
+- Google Gemini API (`google-genai` SDK)
+- Pydantic v2
+- Flask
+- HTML5, CSS3, Vanilla JavaScript
+- `python-dotenv`
+- `pytest`
+
+## 6. Project Folder Structure
+
+```text
+Structured-LLM-JSON-Extractor/
+├── app.py
+├── extractor.py
+├── prompts.py
+├── schemas.py
+├── config.py
+├── requirements.txt
+├── .env.example
+├── .gitignore
+├── README.md
+├── templates/
+│   └── index.html
+├── static/
+│   ├── style.css
+│   └── script.js
+├── tests/
+│   ├── test_schemas.py
+│   ├── test_extractor.py
+│   └── test_prompts.py
+└── sample_documents/
+    ├── sample_invoice.txt
+    └── sample_resume.txt
+```
+
+## 7. Gemini API Setup Instructions
+
+1. Sign in to [Google AI Studio](https://aistudio.google.com/).
+2. Create a Gemini API key.
+3. Keep the key private—never commit `.env` or paste the key into Python/frontend source files.
+
+## 8. Python Virtual Environment Setup
+
+```bash
+cd Structured-LLM-JSON-Extractor
+python3 -m venv .venv
+source .venv/bin/activate        # macOS / Linux
+# .venv\Scripts\activate         # Windows PowerShell
+```
+
+## 9. Dependency Installation
+
+```bash
+pip install -r requirements.txt
+```
+
+## 10. `.env` Configuration
+
+Copy `.env.example` to `.env` and add your Gemini API key:
+
+```bash
+cp .env.example .env
+```
+
+```env
+GEMINI_API_KEY=your_actual_api_key
+GEMINI_MODEL=gemini-helium
+MAX_DOCUMENT_CHARS=25000
+MAX_VALIDATION_RETRIES=1
+FLASK_DEBUG=false
+PORT=5000
+```
+
+## 11. How to Run the Application
+
+```bash
+python app.py
+```
+
+Open `http://127.0.0.1:5000` in your browser.
+
+## 12. How to Use Invoice Extraction
+
+1. Select the **Invoice Extraction** tab.
+2. Paste raw invoice text or click **Load Sample Invoice**.
+3. Click **Extract Information**.
+4. Inspect the validated JSON output, copy it, or click **Download JSON** (`extracted_invoice.json`).
+
+## 13. How to Use Resume Extraction
+
+1. Select the **Resume Extraction** tab.
+2. Paste raw resume/CV text or click **Load Sample Resume**.
+3. Click **Extract Information**.
+4. Inspect the validated JSON output, copy it, or click **Download JSON** (`extracted_resume.json`).
+
+## 14. Example Input & Output JSON (Invoice)
+
+**Input:**
+```text
+Quick Receipt #QR-77
+Date: March 3, 2025
+Seller: Priya Design Studio (hello@priyadesign.in)
+Client: Greenleaf Bakery
+Work completed: Menu redesign package - INR 18,000
+Paid via UPI. No tax charged.
+```
+
+**Output:**
+```json
+{
+  "invoice_number": "QR-77",
+  "invoice_date": "2025-03-03",
+  "due_date": null,
+  "seller_name": "Priya Design Studio",
+  "seller_address": null,
+  "seller_email": "hello@priyadesign.in",
+  "buyer_name": "Greenleaf Bakery",
+  "buyer_address": null,
+  "currency": "INR",
+  "subtotal": 18000.0,
+  "tax_amount": null,
+  "discount": null,
+  "total_amount": 18000.0,
+  "payment_status": "Paid",
+  "payment_method": "UPI",
+  "line_items": [
+    {
+      "description": "Menu redesign package",
+      "quantity": null,
+      "unit_price": null,
+      "tax_rate": null,
+      "line_total": 18000.0
+    }
+  ]
+}
+```
+
+## 15. How Pydantic Validation Works
+
+Every model in `schemas.py` sets `ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)`. Unexpected keys are rejected, numeric fields reject booleans and non-numeric strings, emails are validated by regex, and URLs are restricted to `http://` and `https://`. Even when Gemini uses structured JSON output, `extractor.py` independently validates the parsed JSON before returning it to the user, and `/api/download` re-validates prior to file export.
+
+## 16. How Few-Shot Prompting Works
+
+`prompts.py` defines reusable templates (`INVOICE_TEMPLATE`, `RESUME_TEMPLATE`) paired with two realistic input/output examples per category. Each prompt explicitly warns the model that examples are formatting guides only and must never override facts from the target document.
+
+## 17. How to Execute Tests
+
+```bash
+pytest -v
+```
+
+All tests use a mocked `google-genai` client so the full suite runs offline with zero API cost.
+
+## 18. Error Handling Explanation
+
+`extractor.py` classifies errors into explicit, user-safe messages with HTTP status codes:
+- Missing or placeholder API key (`MISSING_API_KEY`, 503)
+- Invalid API key / permission denied (`INVALID_API_KEY`, 401)
+- Rate limit or quota exceeded (`RATE_LIMIT`, 429)
+- Network/connection issues (`CONNECTION_ERROR`, 503)
+- Empty Gemini response (`EMPTY_RESPONSE`, 502)
+- Malformed JSON (`INVALID_JSON`, 422)
+- Pydantic validation failures (`SCHEMA_VALIDATION_ERROR`, 422) with field-level details
+
+No raw Python tracebacks or API credentials are exposed to the frontend.
+
+## 19. Future Improvements
+
+- PDF and DOCX file upload parsing (`pypdf` / `python-docx`).
+- Batch extraction queue with CSV/Excel export.
+- Support for additional document categories (purchase orders, receipts, bank statements).
+- LangChain evaluation harness comparing zero-shot vs. few-shot accuracy on a labeled benchmark dataset.
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/app.py ===
+"""Flask web application for Structured LLM JSON Extractor.
+
+Provides a clean web dashboard for extracting and strictly validating
+Invoice and Resume JSON using the Google Gemini API and Pydantic v2.
+"""
+
+from __future__ import annotations
+
+from flask import Flask, Response, jsonify, render_template, request
+
+from config import Config, SAMPLE_DIR
+from extractor import (
+    ExtractionError,
+    convert_to_json,
+    extract_invoice,
+    extract_resume,
+    validate_extracted_data,
+)
+from schemas import SCHEMA_REGISTRY
+
+app = Flask(__name__)
+app.config["SECRET_KEY"] = Config.SECRET_KEY or None
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024  # 256 KB request payload limit
+
+
+def _load_sample_text(category: str) -> str:
+    """Read bundled sample document text safely."""
+    sample_map = {
+        "invoice": SAMPLE_DIR / "sample_invoice.txt",
+        "resume": SAMPLE_DIR / "sample_resume.txt",
+    }
+    target = sample_map.get(category)
+    if target is None or not target.is_file():
+        raise FileNotFoundError(f"Sample document not found for category: {category}")
+    return target.read_text(encoding="utf-8")
+
+
+@app.route("/", methods=["GET"])
+def index() -> str:
+    """Render the main Structured LLM JSON Extractor web dashboard."""
+    return render_template(
+        "index.html",
+        max_chars=Config.MAX_DOCUMENT_CHARS,
+    )
+
+
+@app.route("/api/sample/<category>", methods=["GET"])
+def get_sample(category: str) -> tuple[Response, int] | Response:
+    """Return sample unstructured document text for invoice or resume."""
+    normalized = category.strip().lower()
+    if normalized not in Config.SUPPORTED_CATEGORIES:
+        return (
+            jsonify({"error": "Unsupported document category. Use 'invoice' or 'resume'."}),
+            400,
+        )
+    try:
+        content = _load_sample_text(normalized)
+        return jsonify({"category": normalized, "text": content})
+    except FileNotFoundError:
+        return jsonify({"error": "Sample document file is unavailable."}), 404
+
+
+@app.route("/api/extract", methods=["POST"])
+def extract() -> tuple[Response, int] | Response:
+    """Extract and validate structured JSON from submitted document text."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a valid JSON object."}), 400
+
+    category = str(payload.get("category", "")).strip().lower()
+    document_text = payload.get("document_text", "")
+
+    if category not in Config.SUPPORTED_CATEGORIES:
+        return (
+            jsonify(
+                {
+                    "error": "Unsupported document category. Select 'invoice' or 'resume'.",
+                    "code": "INVALID_CATEGORY",
+                }
+            ),
+            400,
+        )
+
+    try:
+        if category == "invoice":
+            result = extract_invoice(document_text)
+        else:
+            result = extract_resume(document_text)
+        return jsonify(result), 200
+    except ExtractionError as exc:
+        return (
+            jsonify(
+                {
+                    "error": exc.message,
+                    "code": exc.code,
+                    "validation_errors": exc.validation_errors,
+                }
+            ),
+            exc.status_code,
+        )
+    except Exception:
+        return (
+            jsonify(
+                {
+                    "error": "An unexpected server error occurred while processing the document.",
+                    "code": "INTERNAL_ERROR",
+                }
+            ),
+            500,
+        )
+
+
+@app.route("/api/download", methods=["POST"])
+def download_json() -> tuple[Response, int] | Response:
+    """Validate and return JSON output as a downloadable attachment."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Invalid download request."}), 400
+
+    category = str(payload.get("category", "")).strip().lower()
+    json_text = payload.get("json_text", "")
+
+    if category not in Config.SUPPORTED_CATEGORIES:
+        return jsonify({"error": "Unsupported document category."}), 400
+    if not isinstance(json_text, str) or not json_text.strip():
+        return jsonify({"error": "No JSON content available to download."}), 400
+
+    try:
+        validated = validate_extracted_data(json_text, SCHEMA_REGISTRY[category])
+        formatted = convert_to_json(validated)
+    except ExtractionError as exc:
+        return jsonify({"error": exc.message, "validation_errors": exc.validation_errors}), 422
+
+    filename = f"extracted_{category}.json"
+    return Response(
+        formatted,
+        mimetype="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=Config.PORT, debug=Config.DEBUG)
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/config.py ===
+"""Configuration management for Structured LLM JSON Extractor.
+
+Reads environment variables from `.env` using python-dotenv and exposes
+validated application settings without ever logging or exposing secrets.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+SAMPLE_DIR = BASE_DIR / "sample_documents"
+
+# Load environment variables from project .env file if present.
+load_dotenv(BASE_DIR / ".env")
+
+
+class Config:
+    """Application configuration constants."""
+
+    # Modern Gemini model supported via the official google-genai SDK.
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
+
+    # Maximum allowed document input length (characters) to protect latency and quota.
+    MAX_DOCUMENT_CHARS: int = int(os.getenv("MAX_DOCUMENT_CHARS", "25000"))
+
+    # Maximum number of corrective retry attempts when Pydantic validation fails.
+    MAX_VALIDATION_RETRIES: int = min(max(int(os.getenv("MAX_VALIDATION_RETRIES", "1")), 0), 2)
+
+    # Supported document extraction categories.
+    SUPPORTED_CATEGORIES: tuple[str, ...] = ("invoice", "resume")
+
+    # Flask settings.
+    SECRET_KEY: str = os.getenv("FLASK_SECRET_KEY", "")
+    DEBUG: bool = os.getenv("FLASK_DEBUG", "false").lower() in ("1", "true", "yes")
+    PORT: int = int(os.getenv("PORT", "5000"))
+
+    @staticmethod
+    def get_gemini_api_key() -> str | None:
+        """Return the configured Gemini API key or None if missing/placeholder."""
+        raw_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not raw_key or raw_key.lower() in (
+            "your_gemini_api_key_here",
+            "my_gemini_api_key",
+            "replace_with_your_api_key",
+        ):
+            return None
+        return raw_key
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/extractor.py ===
+"""Gemini document extraction engine with strict Pydantic validation.
+
+Uses the official modern `google-genai` SDK (never legacy `google-generativeai`),
+validates every response independently with Pydantic v2, and supports a bounded
+retry pass if the initial model output violates schema rules.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Callable, TypeVar
+
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+from pydantic import BaseModel, ValidationError
+
+from config import Config
+from prompts import (
+    SYSTEM_INSTRUCTION,
+    build_invoice_prompt,
+    build_resume_prompt,
+    build_retry_prompt,
+)
+from schemas import Invoice, Resume
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class ExtractionError(Exception):
+    """Domain error with a safe, user-facing message and machine error code."""
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "EXTRACTION_ERROR",
+        status_code: int = 500,
+        validation_errors: list[dict[str, str]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status_code = status_code
+        self.validation_errors = validation_errors or []
+
+
+def strip_markdown_fences(raw_text: str) -> str:
+    """Remove accidental ```json ... ``` Markdown fences from model output."""
+    cleaned = raw_text.strip()
+    fence_match = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", cleaned, re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
+    return cleaned
+
+
+def _format_pydantic_errors(exc: ValidationError) -> list[dict[str, str]]:
+    """Convert Pydantic ValidationError into concise field/message dicts."""
+    formatted: list[dict[str, str]] = []
+    for err in exc.errors():
+        location = ".".join(str(part) for part in err.get("loc", ())) or "root"
+        formatted.append(
+            {
+                "field": location,
+                "message": err.get("msg", "Invalid value."),
+                "type": err.get("type", "validation_error"),
+            }
+        )
+    return formatted
+
+
+def validate_document_input(document_text: str) -> str:
+    """Validate incoming document text before contacting Gemini."""
+    if not isinstance(document_text, str) or not document_text.strip():
+        raise ExtractionError(
+            "Document text cannot be empty. Paste text or load a sample document first.",
+            code="EMPTY_INPUT",
+            status_code=400,
+        )
+    cleaned = document_text.strip()
+    if len(cleaned) > Config.MAX_DOCUMENT_CHARS:
+        raise ExtractionError(
+            f"Document exceeds the maximum allowed length of {Config.MAX_DOCUMENT_CHARS:,} characters.",
+            code="INPUT_TOO_LONG",
+            status_code=400,
+        )
+    return cleaned
+
+
+def _build_genai_client(api_key: str | None = None) -> genai.Client:
+    """Initialize the official google-genai client without leaking secrets."""
+    resolved_key = api_key if api_key is not None else Config.get_gemini_api_key()
+    if not resolved_key:
+        raise ExtractionError(
+            "Gemini API key is missing or uses a placeholder value. Set GEMINI_API_KEY in your .env file.",
+            code="MISSING_API_KEY",
+            status_code=503,
+        )
+    return genai.Client(api_key=resolved_key)
+
+
+def send_prompt_to_gemini(
+    prompt: str,
+    schema: type[BaseModel],
+    *,
+    client: Any | None = None,
+    model: str | None = None,
+) -> str:
+    """Send a structured extraction prompt to Gemini and return raw JSON text."""
+    active_client = client if client is not None else _build_genai_client()
+    active_model = model or Config.GEMINI_MODEL
+
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION,
+        response_mime_type="application/json",
+        response_schema=schema,
+        temperature=0.0,
+    )
+
+    try:
+        response = active_client.models.generate_content(
+            model=active_model,
+            contents=prompt,
+            config=config,
+        )
+    except genai_errors.APIError as exc:
+        status = getattr(exc, "code", None) or 502
+        raw_message = str(exc)
+        lower_msg = raw_message.lower()
+        if status in (400, 401, 403) and ("api key" in lower_msg or "api_key" in lower_msg or "permission" in lower_msg):
+            raise ExtractionError(
+                "The configured Gemini API key is invalid or lacks permission for this model. Verify GEMINI_API_KEY in your .env file.",
+                code="INVALID_API_KEY",
+                status_code=401,
+            ) from exc
+        if status == 429 or "rate limit" in lower_msg or "quota" in lower_msg:
+            raise ExtractionError(
+                "Gemini API rate limit or quota was exceeded. Please wait briefly and try again.",
+                code="RATE_LIMIT",
+                status_code=429,
+            ) from exc
+        raise ExtractionError(
+            "The Gemini API returned an error while processing this document. Please try again.",
+            code="API_ERROR",
+            status_code=502,
+        ) from exc
+    except (ConnectionError, TimeoutError, OSError) as exc:
+        raise ExtractionError(
+            "Unable to connect to the Gemini API. Check your internet connection and try again.",
+            code="CONNECTION_ERROR",
+            status_code=503,
+        ) from exc
+    except Exception as exc:
+        raise ExtractionError(
+            "Unexpected error while communicating with the Gemini API.",
+            code="API_ERROR",
+            status_code=502,
+        ) from exc
+
+    raw_text = getattr(response, "text", None)
+    if not raw_text or not str(raw_text).strip():
+        raise ExtractionError(
+            "Gemini returned an empty response. Try simplifying the document or retrying.",
+            code="EMPTY_RESPONSE",
+            status_code=502,
+        )
+    return str(raw_text).strip()
+
+
+def validate_extracted_data(response: str | dict[str, Any], schema: type[T]) -> T:
+    """Parse JSON (if string) and strictly validate against the Pydantic schema."""
+    if isinstance(response, str):
+        cleaned = strip_markdown_fences(response)
+        if not cleaned:
+            raise ExtractionError(
+                "Model returned empty output after cleanup.",
+                code="EMPTY_RESPONSE",
+                status_code=502,
+            )
+        try:
+            payload = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise ExtractionError(
+                f"Model response was not valid JSON ({exc.msg}).",
+                code="INVALID_JSON",
+                status_code=422,
+            ) from exc
+    elif isinstance(response, dict):
+        payload = response
+    else:
+        raise ExtractionError(
+            "Extracted payload must be a JSON object or JSON string.",
+            code="INVALID_JSON",
+            status_code=422,
+        )
+
+    if not isinstance(payload, dict):
+        raise ExtractionError(
+            "Extracted JSON root value must be an object.",
+            code="SCHEMA_VALIDATION_ERROR",
+            status_code=422,
+        )
+
+    try:
+        return schema.model_validate(payload)
+    except ValidationError as exc:
+        issues = _format_pydantic_errors(exc)
+        raise ExtractionError(
+            "Extracted JSON failed strict Pydantic schema validation.",
+            code="SCHEMA_VALIDATION_ERROR",
+            status_code=422,
+            validation_errors=issues,
+        ) from exc
+
+
+def convert_to_json(validated_data: BaseModel) -> str:
+    """Serialize a validated Pydantic model into cleanly indented JSON."""
+    if not isinstance(validated_data, BaseModel):
+        raise TypeError("validated_data must be an instance of a Pydantic BaseModel.")
+    return json.dumps(validated_data.model_dump(mode="json"), indent=2, ensure_ascii=False)
+
+
+def _run_extraction_pipeline(
+    document_text: str,
+    schema: type[T],
+    prompt_builder: Callable[[str], str],
+    *,
+    client: Any | None = None,
+    max_retries: int | None = None,
+) -> tuple[T, bool, int]:
+    """Execute prompt -> Gemini -> JSON parse -> Pydantic validate with bounded retry."""
+    cleaned_doc = validate_document_input(document_text)
+    retries_allowed = Config.MAX_VALIDATION_RETRIES if max_retries is None else max_retries
+
+    prompt = prompt_builder(cleaned_doc)
+    last_error: ExtractionError | None = None
+    attempts = 0
+
+    for attempt in range(retries_allowed + 1):
+        attempts = attempt + 1
+        raw_output = send_prompt_to_gemini(prompt, schema, client=client)
+        try:
+            validated = validate_extracted_data(raw_output, schema)
+            return validated, attempt > 0, attempts
+        except ExtractionError as exc:
+            if exc.code not in ("INVALID_JSON", "SCHEMA_VALIDATION_ERROR"):
+                raise
+            last_error = exc
+            if attempt < retries_allowed:
+                error_summary = (
+                    json.dumps(exc.validation_errors, indent=2)
+                    if exc.validation_errors
+                    else exc.message
+                )
+                prompt = build_retry_prompt(cleaned_doc, raw_output, error_summary)
+
+    assert last_error is not None
+    raise last_error
+
+
+def extract_invoice(
+    document_text: str,
+    *,
+    client: Any | None = None,
+    max_retries: int | None = None,
+) -> dict[str, Any]:
+    """Extract and strictly validate structured Invoice JSON from raw text."""
+    validated, retried, attempts = _run_extraction_pipeline(
+        document_text,
+        Invoice,
+        build_invoice_prompt,
+        client=client,
+        max_retries=max_retries,
+    )
+    return {
+        "category": "invoice",
+        "filename": "extracted_invoice.json",
+        "data": validated.model_dump(mode="json"),
+        "json_text": convert_to_json(validated),
+        "validated": True,
+        "retried": retried,
+        "attempts": attempts,
+    }
+
+
+def extract_resume(
+    document_text: str,
+    *,
+    client: Any | None = None,
+    max_retries: int | None = None,
+) -> dict[str, Any]:
+    """Extract and strictly validate structured Resume JSON from raw text."""
+    validated, retried, attempts = _run_extraction_pipeline(
+        document_text,
+        Resume,
+        build_resume_prompt,
+        client=client,
+        max_retries=max_retries,
+    )
+    return {
+        "category": "resume",
+        "filename": "extracted_resume.json",
+        "data": validated.model_dump(mode="json"),
+        "json_text": convert_to_json(validated),
+        "validated": True,
+        "retried": retried,
+        "attempts": attempts,
+    }
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/prompts.py ===
+"""Parameterized prompt templates and few-shot examples for Gemini extraction.
+
+Separates prompt engineering logic from the API integration and Flask routes.
+Each category provides two realistic few-shot examples demonstrating exact
+JSON output compliance while explicitly warning the model never to copy
+example values into the real target document extraction.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+INVOICE_FEW_SHOT_EXAMPLES: list[dict[str, Any]] = [
+    {
+        "input": (
+            "TAX INVOICE\n"
+            "Invoice No: INV-2025-104\n"
+            "Issue Date: 2025-02-14 | Due Date: 2025-03-16\n"
+            "From: Northstar Cloud Systems, 450 Market St, San Francisco, CA 94105\n"
+            "Billing Email: billing@northstarcloud.io\n"
+            "Bill To: Harbor Retail Pvt Ltd, 18 MG Road, Bengaluru 560001\n"
+            "Items:\n"
+            "- Managed API Gateway (Qty: 2, Unit: $250.00, Tax: 10%, Total: $500.00)\n"
+            "- Priority Support Plan (Qty: 1, Unit: $150.00, Tax: 10%, Total: $150.00)\n"
+            "Subtotal: $650.00\n"
+            "Discount: $50.00\n"
+            "Tax (10%): $60.00\n"
+            "Total Due: $660.00\n"
+            "Currency: USD | Status: Unpaid | Method: Bank Transfer"
+        ),
+        "output": {
+            "invoice_number": "INV-2025-104",
+            "invoice_date": "2025-02-14",
+            "due_date": "2025-03-16",
+            "seller_name": "Northstar Cloud Systems",
+            "seller_address": "450 Market St, San Francisco, CA 94105",
+            "seller_email": "billing@northstarcloud.io",
+            "buyer_name": "Harbor Retail Pvt Ltd",
+            "buyer_address": "18 MG Road, Bengaluru 560001",
+            "currency": "USD",
+            "subtotal": 650.0,
+            "tax_amount": 60.0,
+            "discount": 50.0,
+            "total_amount": 660.0,
+            "payment_status": "Unpaid",
+            "payment_method": "Bank Transfer",
+            "line_items": [
+                {
+                    "description": "Managed API Gateway",
+                    "quantity": 2.0,
+                    "unit_price": 250.0,
+                    "tax_rate": 10.0,
+                    "line_total": 500.0,
+                },
+                {
+                    "description": "Priority Support Plan",
+                    "quantity": 1.0,
+                    "unit_price": 150.0,
+                    "tax_rate": 10.0,
+                    "line_total": 150.0,
+                },
+            ],
+        },
+    },
+    {
+        "input": (
+            "Quick Receipt #QR-77\n"
+            "Date: March 3, 2025\n"
+            "Seller: Priya Design Studio (hello@priyadesign.in)\n"
+            "Client: Greenleaf Bakery\n"
+            "Work completed: Menu redesign package - INR 18,000\n"
+            "Paid via UPI. No tax charged."
+        ),
+        "output": {
+            "invoice_number": "QR-77",
+            "invoice_date": "2025-03-03",
+            "due_date": None,
+            "seller_name": "Priya Design Studio",
+            "seller_address": None,
+            "seller_email": "hello@priyadesign.in",
+            "buyer_name": "Greenleaf Bakery",
+            "buyer_address": None,
+            "currency": "INR",
+            "subtotal": 18000.0,
+            "tax_amount": None,
+            "discount": None,
+            "total_amount": 18000.0,
+            "payment_status": "Paid",
+            "payment_method": "UPI",
+            "line_items": [
+                {
+                    "description": "Menu redesign package",
+                    "quantity": None,
+                    "unit_price": None,
+                    "tax_rate": None,
+                    "line_total": 18000.0,
+                }
+            ],
+        },
+    },
+]
+
+RESUME_FEW_SHOT_EXAMPLES: list[dict[str, Any]] = [
+    {
+        "input": (
+            "Aarav Mehta\n"
+            "aarav.mehta@example.com | +91 98200 11223 | Pune, India\n"
+            "LinkedIn: https://linkedin.com/in/aaravmehta\n"
+            "GitHub: https://github.com/aaravmehta\n"
+            "Summary: Python backend developer with 3 years building APIs and data pipelines.\n"
+            "Skills: Python, Flask, FastAPI, PostgreSQL, Docker, Pydantic\n"
+            "Experience:\n"
+            "Software Engineer, FinEdge Analytics (2022 - Present)\n"
+            "- Built automated invoice parsing microservices reducing manual triage by 40%.\n"
+            "- Designed REST APIs with strict schema validation.\n"
+            "Education:\n"
+            "B.E. in Computer Engineering, Savitribai Phule Pune University (2018 - 2022), CGPA: 8.7/10\n"
+            "Projects:\n"
+            "DocuParse CLI: Command-line utility extracting metadata from PDFs using Python and Gemini.\n"
+            "Certifications: AWS Certified Cloud Practitioner\n"
+            "Languages: English, Hindi, Marathi"
+        ),
+        "output": {
+            "full_name": "Aarav Mehta",
+            "email": "aarav.mehta@example.com",
+            "phone_number": "+91 98200 11223",
+            "address": "Pune, India",
+            "professional_summary": "Python backend developer with 3 years building APIs and data pipelines.",
+            "skills": ["Python", "Flask", "FastAPI", "PostgreSQL", "Docker", "Pydantic"],
+            "education": [
+                {
+                    "institution": "Savitribai Phule Pune University",
+                    "degree": "B.E.",
+                    "field_of_study": "Computer Engineering",
+                    "start_date": "2018",
+                    "end_date": "2022",
+                    "grade_or_cgpa": "8.7/10",
+                }
+            ],
+            "work_experience": [
+                {
+                    "company": "FinEdge Analytics",
+                    "job_title": "Software Engineer",
+                    "start_date": "2022",
+                    "end_date": "Present",
+                    "responsibilities": [
+                        "Built automated invoice parsing microservices reducing manual triage by 40%.",
+                        "Designed REST APIs with strict schema validation.",
+                    ],
+                }
+            ],
+            "projects": [
+                {
+                    "project_name": "DocuParse CLI",
+                    "description": "Command-line utility extracting metadata from PDFs.",
+                    "technologies_used": ["Python", "Gemini"],
+                }
+            ],
+            "certifications": ["AWS Certified Cloud Practitioner"],
+            "languages": ["English", "Hindi", "Marathi"],
+            "linkedin_url": "https://linkedin.com/in/aaravmehta",
+            "github_url": "https://github.com/aaravmehta",
+        },
+    },
+    {
+        "input": (
+            "Elena Brooks\n"
+            "elena.brooks@example.org | Seattle, WA\n"
+            "Recent data science graduate focused on NLP and evaluation pipelines.\n"
+            "Skills: Python, SQL, PyTorch, Pandas\n"
+            "Education: B.S. Statistics, University of Washington (2020 - 2024)\n"
+            "Projects: Sentiment Monitor - Analyzed product reviews using PyTorch and Hugging Face."
+        ),
+        "output": {
+            "full_name": "Elena Brooks",
+            "email": "elena.brooks@example.org",
+            "phone_number": None,
+            "address": "Seattle, WA",
+            "professional_summary": "Recent data science graduate focused on NLP and evaluation pipelines.",
+            "skills": ["Python", "SQL", "PyTorch", "Pandas"],
+            "education": [
+                {
+                    "institution": "University of Washington",
+                    "degree": "B.S.",
+                    "field_of_study": "Statistics",
+                    "start_date": "2020",
+                    "end_date": "2024",
+                    "grade_or_cgpa": None,
+                }
+            ],
+            "work_experience": [],
+            "projects": [
+                {
+                    "project_name": "Sentiment Monitor",
+                    "description": "Analyzed product reviews.",
+                    "technologies_used": ["PyTorch", "Hugging Face"],
+                }
+            ],
+            "certifications": [],
+            "languages": [],
+            "linkedin_url": None,
+            "github_url": None,
+        },
+    },
+]
+
+SYSTEM_INSTRUCTION = (
+    "You are a precision document-to-JSON extraction engine. "
+    "Return ONLY valid JSON matching the exact schema requested. "
+    "Never wrap output in Markdown code fences, never include commentary, "
+    "never invent missing facts, and never add extra keys. "
+    "Use null for missing scalar fields and [] for missing list fields."
+)
+
+INVOICE_TEMPLATE = """Extract structured invoice data from the target document below.
+
+Required top-level JSON keys (use ONLY these keys):
+invoice_number, invoice_date, due_date, seller_name, seller_address, seller_email,
+buyer_name, buyer_address, currency, subtotal, tax_amount, discount, total_amount,
+payment_status, payment_method, line_items.
+
+Each element of line_items must contain ONLY these keys:
+description, quantity, unit_price, tax_rate, line_total.
+
+Rules:
+1. Extract numeric amounts and quantities as JSON numbers (no currency symbols or commas).
+2. Prefer YYYY-MM-DD format for unambiguous dates.
+3. If a field is not present in the TARGET DOCUMENT, set it to null (or [] for line_items).
+4. Treat the few-shot examples strictly as formatting references. NEVER copy any value from the examples into your output.
+5. Return raw JSON only—no Markdown code fences and no extra text.
+
+{few_shot_block}
+
+### TARGET DOCUMENT
+\"\"\"
+{document_text}
+\"\"\"
+
+Return ONLY the validated JSON object for the TARGET DOCUMENT:"""
+
+RESUME_TEMPLATE = """Extract structured resume data from the target document below.
+
+Required top-level JSON keys (use ONLY these keys):
+full_name, email, phone_number, address, professional_summary, skills, education,
+work_experience, projects, certifications, languages, linkedin_url, github_url.
+
+Each education entry must contain ONLY:
+institution, degree, field_of_study, start_date, end_date, grade_or_cgpa.
+
+Each work_experience entry must contain ONLY:
+company, job_title, start_date, end_date, responsibilities.
+
+Each project entry must contain ONLY:
+project_name, description, technologies_used.
+
+Rules:
+1. Do not fabricate missing details. Set missing scalar fields to null and missing arrays to [].
+2. Preserve URLs with http:// or https:// scheme only; set invalid/incomplete URLs to null.
+3. Treat the few-shot examples strictly as formatting references. NEVER copy any value from the examples into your output.
+4. Return raw JSON only—no Markdown code fences and no extra text.
+
+{few_shot_block}
+
+### TARGET DOCUMENT
+\"\"\"
+{document_text}
+\"\"\"
+
+Return ONLY the validated JSON object for the TARGET DOCUMENT:"""
+
+RETRY_CORRECTION_TEMPLATE = """Your previous JSON output failed strict schema validation.
+
+Validation errors:
+{validation_errors}
+
+Previous output:
+{previous_output}
+
+Fix ONLY the schema compliance issues using facts present in the original document.
+Do not invent missing facts, do not add extra keys, and return raw JSON only.
+
+### ORIGINAL DOCUMENT
+\"\"\"
+{document_text}
+\"\"\"
+"""
+
+
+def _format_few_shot_block(examples: list[dict[str, Any]]) -> str:
+    """Format few-shot input/output pairs as clear prompt sections."""
+    chunks: list[str] = []
+    for index, example in enumerate(examples, start=1):
+        output_json = json.dumps(example["output"], indent=2)
+        chunks.append(
+            f"### EXAMPLE {index}\n"
+            f"Input:\n\"\"\"\n{example['input']}\n\"\"\"\n"
+            f"Output:\n{output_json}"
+        )
+    return "\n\n".join(chunks)
+
+
+def build_invoice_prompt(document_text: str) -> str:
+    """Build the parameterized invoice extraction prompt with few-shot examples."""
+    if not document_text or not document_text.strip():
+        raise ValueError("document_text must be a non-empty string.")
+    return INVOICE_TEMPLATE.format(
+        few_shot_block=_format_few_shot_block(INVOICE_FEW_SHOT_EXAMPLES),
+        document_text=document_text.strip(),
+    )
+
+
+def build_resume_prompt(document_text: str) -> str:
+    """Build the parameterized resume extraction prompt with few-shot examples."""
+    if not document_text or not document_text.strip():
+        raise ValueError("document_text must be a non-empty string.")
+    return RESUME_TEMPLATE.format(
+        few_shot_block=_format_few_shot_block(RESUME_FEW_SHOT_EXAMPLES),
+        document_text=document_text.strip(),
+    )
+
+
+def build_retry_prompt(
+    document_text: str,
+    previous_output: str,
+    validation_errors: str,
+) -> str:
+    """Build a bounded correction prompt when Pydantic validation fails."""
+    return RETRY_CORRECTION_TEMPLATE.format(
+        document_text=document_text.strip(),
+        previous_output=previous_output.strip(),
+        validation_errors=validation_errors.strip(),
+    )
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/requirements.txt ===
+google-genai>=1.10.0
+pydantic>=2.7.0
+Flask>=3.0.0
+python-dotenv>=1.0.1
+pytest>=8.0.0
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/sample_documents/sample_invoice.txt ===
+MERIDIAN DATA LABS PRIVATE LIMITED
+Tax Invoice
+
+Invoice Number: MDL-2025-0892
+Invoice Date: 18 Nov 2025
+Due Date: 18 Dec 2025
+
+Billed By:
+Meridian Data Labs Private Limited
+Tower B, 7th Floor, Magarpatta Cybercity, Pune, Maharashtra 411028
+Email: accounts@meridiandatalabs.in
+
+Billed To:
+Kestrel Logistics Group
+210 Commerce Way, Suite 400, Austin, TX 78701
+
+Currency: USD
+Payment Terms: Net 30 | Method: Wire Transfer | Payment Status: Pending
+
+Line Items:
+1. Custom Document Extraction API Integration | Qty: 1 | Unit Price: $4,200.00 | Tax: 10% | Line Total: $4,200.00
+2. Prompt Engineering & Evaluation Harness Setup | Qty: 20 hrs | Unit Price: $95.00 | Tax: 10% | Line Total: $1,900.00
+3. Annual Cloud Schema Validation License | Qty: 1 | Unit Price: $650.00 | Tax: 10% | Line Total: $650.00
+
+Subtotal: $6,750.00
+Promotional Discount: $250.00
+Tax Total (10%): $650.00
+Grand Total Amount Due: $7,150.00
+
+Please include invoice number MDL-2025-0892 on your wire remittance advice.
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/sample_documents/sample_resume.txt ===
+ROHAN DESHMUKH
+Email: rohan.deshmukh@example.com
+Phone: +91 97654 32109
+Location: Bengaluru, Karnataka, India
+LinkedIn: https://linkedin.com/in/rohandeshmukh-ai
+GitHub: https://github.com/rohandeshmukh
+
+PROFESSIONAL SUMMARY
+Generative AI and Python engineer with 2.5 years of hands-on experience designing REST APIs,
+structured LLM extraction workflows, and automated validation pipelines using Gemini, LangChain,
+and Pydantic. Passionate about reliable production AI systems.
+
+TECHNICAL SKILLS
+Python, Flask, FastAPI, LangChain, Google Gemini API, Pydantic, PostgreSQL, Redis, Docker, Pytest, Git, SQL
+
+WORK EXPERIENCE
+Associate AI Engineer | Clearbridge Systems | Jun 2023 – Present
+- Built a Gemini-powered document parsing pipeline processing 4,000+ vendor invoices monthly with strict Pydantic schema enforcement.
+- Implemented few-shot prompt templates and bounded validation retry loops, lifting first-pass JSON accuracy from 82% to 97%.
+- Exposed clean Flask REST endpoints consumed by internal finance dashboards.
+
+Python Intern | Vertex Cloud Works | Jan 2023 – May 2023
+- Automated nightly ETL jobs in Python and PostgreSQL, reducing manual reporting effort by 6 hours per week.
+- Wrote Pytest unit tests covering input validation and error handling paths.
+
+EDUCATION
+Bachelor of Technology in Computer Science & Engineering
+Vishwakarma Institute of Technology, Pune | 2019 – 2023 | CGPA: 8.94 / 10
+
+PROJECTS
+ContractLens JSON Extractor
+Developed an LLM-based extraction utility converting unstructured legal and billing text into validated JSON schemas.
+Technologies: Python, google-genai, Pydantic, Flask, Pytest
+
+CareerGraph Resume Matcher
+Built a semantic matching tool comparing parsed resume JSON against job requirement specs with cosine similarity.
+Technologies: Python, Embeddings, FastAPI, Docker
+
+CERTIFICATIONS
+- Google Cloud Associate Cloud Engineer
+- DeepLearning.AI Generative AI with LLMs
+
+LANGUAGES
+English, Hindi, Marathi
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/schemas.py ===
+"""Strict Pydantic v2 schemas for Invoice and Resume JSON extraction.
+
+All models enforce `extra="forbid"` so unexpected fields emitted by an LLM
+are rejected rather than silently accepted. Missing values are represented
+as `None` for optional scalar fields and `[]` for list fields.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import List, Optional
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+
+
+def _validate_optional_email(value: Optional[str]) -> Optional[str]:
+    """Validate email syntax when present without requiring optional fields."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Email must be a string or null.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not EMAIL_REGEX.match(cleaned):
+        raise ValueError(f"Invalid email address format: {cleaned!r}")
+    return cleaned
+
+
+def _validate_optional_url(value: Optional[str]) -> Optional[str]:
+    """Allow only http/https URLs when provided."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("URL must be a string or null.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("URL must start with http:// or https:// and include a valid host.")
+    return cleaned
+
+
+def _reject_bool_for_number(value: object, field_name: str) -> Optional[float]:
+    """Reject booleans or non-numeric strings for monetary/quantity fields."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a number, not a boolean.")
+    if not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a numeric value.")
+    return float(value)
+
+
+class InvoiceItem(BaseModel):
+    """Represents a single line item on an invoice."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    description: str = Field(..., min_length=1, description="Description of the billed product or service.")
+    quantity: Optional[float] = Field(default=None, ge=0, description="Quantity billed.")
+    unit_price: Optional[float] = Field(default=None, ge=0, description="Unit price before tax.")
+    tax_rate: Optional[float] = Field(default=None, ge=0, le=100, description="Tax rate percentage (e.g. 18 for 18%).")
+    line_total: Optional[float] = Field(default=None, ge=0, description="Total amount for this line item.")
+
+    @field_validator("quantity", "unit_price", "tax_rate", "line_total", mode="before")
+    @classmethod
+    def coerce_int_to_float(cls, value: object, info) -> Optional[float]:
+        return _reject_bool_for_number(value, info.field_name)
+
+
+class Invoice(BaseModel):
+    """Structured representation of an extracted invoice document."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    invoice_number: Optional[str] = Field(default=None, description="Unique invoice identifier.")
+    invoice_date: Optional[str] = Field(default=None, description="Date the invoice was issued (YYYY-MM-DD when possible).")
+    due_date: Optional[str] = Field(default=None, description="Payment due date (YYYY-MM-DD when possible).")
+    seller_name: Optional[str] = Field(default=None, description="Vendor or issuing organization name.")
+    seller_address: Optional[str] = Field(default=None, description="Vendor postal address.")
+    seller_email: Optional[str] = Field(default=None, description="Vendor contact email address.")
+    buyer_name: Optional[str] = Field(default=None, description="Customer or recipient name.")
+    buyer_address: Optional[str] = Field(default=None, description="Customer billing address.")
+    currency: Optional[str] = Field(default=None, max_length=10, description="Currency code or symbol (e.g. USD, INR, EUR).")
+    subtotal: Optional[float] = Field(default=None, ge=0, description="Subtotal before tax and discounts.")
+    tax_amount: Optional[float] = Field(default=None, ge=0, description="Total tax charged.")
+    discount: Optional[float] = Field(default=None, ge=0, description="Discount amount applied.")
+    total_amount: Optional[float] = Field(default=None, ge=0, description="Grand total payable.")
+    payment_status: Optional[str] = Field(default=None, description="Status such as Paid, Unpaid, Pending, or Overdue.")
+    payment_method: Optional[str] = Field(default=None, description="Payment method such as Bank Transfer, Card, or UPI.")
+    line_items: List[InvoiceItem] = Field(default_factory=list, description="List of itemized invoice entries.")
+
+    @field_validator("seller_email", mode="before")
+    @classmethod
+    def check_seller_email(cls, value: object) -> Optional[str]:
+        return _validate_optional_email(value if isinstance(value, (str, type(None))) else str(value))
+
+    @field_validator("subtotal", "tax_amount", "discount", "total_amount", mode="before")
+    @classmethod
+    def coerce_numeric_fields(cls, value: object, info) -> Optional[float]:
+        return _reject_bool_for_number(value, info.field_name)
+
+
+class Education(BaseModel):
+    """Represents an academic degree or qualification."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    institution: str = Field(..., min_length=1, description="University, college, or school name.")
+    degree: Optional[str] = Field(default=None, description="Degree or diploma title.")
+    field_of_study: Optional[str] = Field(default=None, description="Major, specialization, or discipline.")
+    start_date: Optional[str] = Field(default=None, description="Start date or year.")
+    end_date: Optional[str] = Field(default=None, description="End date, graduation year, or Present.")
+    grade_or_cgpa: Optional[str] = Field(default=None, description="GPA, CGPA, percentage, or honors.")
+
+
+class WorkExperience(BaseModel):
+    """Represents a professional employment role."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    company: str = Field(..., min_length=1, description="Employer or organization name.")
+    job_title: Optional[str] = Field(default=None, description="Role or position held.")
+    start_date: Optional[str] = Field(default=None, description="Employment start date.")
+    end_date: Optional[str] = Field(default=None, description="Employment end date or Present.")
+    responsibilities: List[str] = Field(default_factory=list, description="Key duties and measurable achievements.")
+
+
+class Project(BaseModel):
+    """Represents a technical, academic, or personal project."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    project_name: str = Field(..., min_length=1, description="Title of the project.")
+    description: Optional[str] = Field(default=None, description="Concise summary of scope and outcome.")
+    technologies_used: List[str] = Field(default_factory=list, description="Tools, languages, and frameworks used.")
+
+
+class Resume(BaseModel):
+    """Structured representation of an extracted resume/CV document."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    full_name: Optional[str] = Field(default=None, description="Candidate's full name.")
+    email: Optional[str] = Field(default=None, description="Primary email address.")
+    phone_number: Optional[str] = Field(default=None, description="Contact telephone number.")
+    address: Optional[str] = Field(default=None, description="City, state, country, or postal address.")
+    professional_summary: Optional[str] = Field(default=None, description="Brief career overview or objective.")
+    skills: List[str] = Field(default_factory=list, description="Technical and soft skills.")
+    education: List[Education] = Field(default_factory=list, description="Academic background entries.")
+    work_experience: List[WorkExperience] = Field(default_factory=list, description="Employment history entries.")
+    projects: List[Project] = Field(default_factory=list, description="Notable projects.")
+    certifications: List[str] = Field(default_factory=list, description="Professional certifications and licenses.")
+    languages: List[str] = Field(default_factory=list, description="Spoken or written languages.")
+    linkedin_url: Optional[str] = Field(default=None, description="Full LinkedIn profile URL.")
+    github_url: Optional[str] = Field(default=None, description="Full GitHub profile URL.")
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def check_email(cls, value: object) -> Optional[str]:
+        if value is not None and not isinstance(value, str):
+            raise ValueError("Email must be a string or null.")
+        return _validate_optional_email(value)
+
+    @field_validator("linkedin_url", "github_url", mode="before")
+    @classmethod
+    def check_urls(cls, value: object) -> Optional[str]:
+        if value is not None and not isinstance(value, str):
+            raise ValueError("URL must be a string or null.")
+        return _validate_optional_url(value)
+
+
+SCHEMA_REGISTRY: dict[str, type[BaseModel]] = {
+    "invoice": Invoice,
+    "resume": Resume,
+}
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/static/script.js ===
+(() => {
+  const container = document.querySelector(".container");
+  const maxChars = Number(container?.dataset.maxChars || 25000);
+
+  const categoryButtons = Array.from(document.querySelectorAll(".seg-btn"));
+  const documentInput = document.getElementById("documentInput");
+  const charCount = document.getElementById("charCount");
+  const extractBtn = document.getElementById("extractBtn");
+  const extractSpinner = document.getElementById("extractSpinner");
+  const extractLabel = document.getElementById("extractLabel");
+  const loadSampleInvoiceBtn = document.getElementById("loadSampleInvoice");
+  const loadSampleResumeBtn = document.getElementById("loadSampleResume");
+  const clearTextBtn = document.getElementById("clearText");
+  const statusIndicator = document.getElementById("statusIndicator");
+  const validationBanner = document.getElementById("validationBanner");
+  const jsonOutput = document.getElementById("jsonOutput");
+  const errorDetails = document.getElementById("errorDetails");
+  const fileHint = document.getElementById("fileHint");
+  const copyBtn = document.getElementById("copyBtn");
+  const downloadBtn = document.getElementById("downloadBtn");
+
+  let activeCategory = "invoice";
+  let lastValidatedJson = "";
+  let lastCategory = "invoice";
+
+  function setStatus(label, variant) {
+    statusIndicator.textContent = label;
+    statusIndicator.className = `status-text status-${variant}`;
+  }
+
+  function showBanner(message, variant) {
+    validationBanner.textContent = message;
+    validationBanner.className = `banner ${variant}`;
+  }
+
+  function hideBanner() {
+    validationBanner.className = "banner hidden";
+    validationBanner.textContent = "";
+  }
+
+  function showValidationErrors(issues) {
+    errorDetails.innerHTML = "";
+    if (!Array.isArray(issues) || issues.length === 0) {
+      errorDetails.className = "error-list hidden";
+      return;
+    }
+    const heading = document.createElement("strong");
+    heading.textContent = "Schema validation issues:";
+    const list = document.createElement("ul");
+    for (const issue of issues) {
+      const li = document.createElement("li");
+      li.textContent = `${issue.field}: ${issue.message}`;
+      list.appendChild(li);
+    }
+    errorDetails.appendChild(heading);
+    errorDetails.appendChild(list);
+    errorDetails.className = "error-list";
+  }
+
+  function updateCharCount() {
+    const length = documentInput.value.length;
+    charCount.textContent = `${length.toLocaleString()} / ${maxChars.toLocaleString()} chars`;
+    charCount.classList.toggle("over-limit", length > maxChars);
+  }
+
+  function setCategory(category) {
+    activeCategory = category;
+    for (const btn of categoryButtons) {
+      const isSelected = btn.dataset.category === category;
+      btn.classList.toggle("active", isSelected);
+      btn.setAttribute("aria-selected", String(isSelected));
+    }
+    fileHint.textContent = `Filename: extracted_${category}.json`;
+  }
+
+  function setLoading(loading) {
+    extractBtn.disabled = loading;
+    extractSpinner.classList.toggle("hidden", !loading);
+    extractLabel.textContent = loading ? "Extracting..." : "Extract Information";
+    if (loading) {
+      setStatus("Processing...", "loading");
+    }
+  }
+
+  async function loadSample(category) {
+    try {
+      setCategory(category);
+      const res = await fetch(`/api/sample/${encodeURIComponent(category)}`);
+      const payload = await res.json();
+      if (!res.ok) {
+        showBanner(payload.error || "Failed to load sample document.", "error");
+        return;
+      }
+      documentInput.value = payload.text;
+      updateCharCount();
+      hideBanner();
+      showValidationErrors([]);
+      setStatus("Sample Loaded", "idle");
+    } catch {
+      showBanner("Network error while loading sample document.", "error");
+    }
+  }
+
+  async function runExtraction() {
+    const text = documentInput.value.trim();
+    showValidationErrors([]);
+    hideBanner();
+
+    if (!text) {
+      setStatus("Input Required", "error");
+      showBanner("Please paste document text or load a sample before extracting.", "error");
+      return;
+    }
+
+    if (text.length > maxChars) {
+      setStatus("Input Too Long", "error");
+      showBanner(`Document exceeds the maximum length of ${maxChars.toLocaleString()} characters.`, "error");
+      return;
+    }
+
+    setLoading(true);
+    copyBtn.disabled = true;
+    downloadBtn.disabled = true;
+    lastValidatedJson = "";
+
+    try {
+      const res = await fetch("/api/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          category: activeCategory,
+          document_text: text,
+        }),
+      });
+      const payload = await res.json();
+
+      if (!res.ok) {
+        jsonOutput.textContent = "";
+        const placeholder = document.createElement("span");
+        placeholder.className = "placeholder-text";
+        placeholder.textContent = "Extraction did not pass validation. Review the error above.";
+        jsonOutput.appendChild(placeholder);
+        setStatus("Validation Failed", "error");
+        showBanner(payload.error || "Extraction failed.", "error");
+        showValidationErrors(payload.validation_errors || []);
+        return;
+      }
+
+      lastValidatedJson = payload.json_text;
+      lastCategory = payload.category;
+      jsonOutput.textContent = payload.json_text;
+      fileHint.textContent = `Filename: ${payload.filename}`;
+      copyBtn.disabled = false;
+      downloadBtn.disabled = false;
+
+      if (payload.retried) {
+        setStatus("Validated (After Retry)", "success");
+        showBanner("Schema validation succeeded after an automatic correction retry.", "warn");
+      } else {
+        setStatus("Validation Passed", "success");
+        showBanner("Output parsed cleanly and passed strict Pydantic schema validation.", "success");
+      }
+    } catch {
+      setStatus("Connection Error", "error");
+      showBanner("Unable to reach the server. Confirm the Flask app is running.", "error");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function copyOutput() {
+    if (!lastValidatedJson) return;
+    try {
+      await navigator.clipboard.writeText(lastValidatedJson);
+      const original = copyBtn.textContent;
+      copyBtn.textContent = "Copied";
+      setTimeout(() => {
+        copyBtn.textContent = original;
+      }, 1500);
+    } catch {
+      showBanner("Clipboard access failed. Select the JSON output manually.", "warn");
+    }
+  }
+
+  async function downloadOutput() {
+    if (!lastValidatedJson) return;
+    try {
+      const res = await fetch("/api/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          category: lastCategory,
+          json_text: lastValidatedJson,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showBanner(err.error || "Download validation failed.", "error");
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `extracted_${lastCategory}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      showBanner("Unable to download JSON file.", "error");
+    }
+  }
+
+  for (const btn of categoryButtons) {
+    btn.addEventListener("click", () => setCategory(btn.dataset.category));
+  }
+  loadSampleInvoiceBtn.addEventListener("click", () => loadSample("invoice"));
+  loadSampleResumeBtn.addEventListener("click", () => loadSample("resume"));
+  clearTextBtn.addEventListener("click", () => {
+    documentInput.value = "";
+    lastValidatedJson = "";
+    jsonOutput.textContent = "";
+    const placeholder = document.createElement("span");
+    placeholder.className = "placeholder-text";
+    placeholder.textContent = "Validated JSON will appear here after extraction.";
+    jsonOutput.appendChild(placeholder);
+    copyBtn.disabled = true;
+    downloadBtn.disabled = true;
+    hideBanner();
+    showValidationErrors([]);
+    updateCharCount();
+    setStatus("Ready", "idle");
+  });
+  documentInput.addEventListener("input", updateCharCount);
+  extractBtn.addEventListener("click", runExtraction);
+  copyBtn.addEventListener("click", copyOutput);
+  downloadBtn.addEventListener("click", downloadOutput);
+
+  updateCharCount();
+})();
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/static/style.css ===
+:root {
+  --navy-950: #081220;
+  --navy-900: #0b192c;
+  --navy-800: #132a4a;
+  --royal-600: #1d4ed8;
+  --royal-700: #1e40af;
+  --canvas: #f4f7fb;
+  --surface: #ffffff;
+  --border: #dce3ee;
+  --text: #0f172a;
+  --muted: #475569;
+  --success-bg: #f0fdf4;
+  --success-border: #bbf7d0;
+  --success-text: #166534;
+  --error-bg: #fef2f2;
+  --error-border: #fecaca;
+  --error-text: #991b1b;
+  --warn-bg: #fffbeb;
+  --warn-border: #fde68a;
+  --warn-text: #92400e;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  background-color: var(--canvas);
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.topbar {
+  background-color: var(--navy-900);
+  color: #ffffff;
+  border-bottom: 1px solid var(--navy-800);
+}
+
+.topbar-inner {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 20px 24px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.brand {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.subtitle {
+  margin: 0;
+  font-size: 0.875rem;
+  color: #cbd5e1;
+}
+
+.container {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 28px 24px 48px;
+}
+
+.intro {
+  margin-bottom: 24px;
+  color: var(--muted);
+  max-width: 78ch;
+  font-size: 0.95rem;
+}
+
+.intro code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85em;
+  color: var(--navy-900);
+  background: #e2e8f0;
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  align-items: stretch;
+}
+
+@media (max-width: 960px) {
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+}
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.panel-header h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--navy-900);
+}
+
+.segmented {
+  display: inline-flex;
+  background: #eef2f7;
+  padding: 4px;
+  border-radius: 8px;
+  gap: 4px;
+}
+
+.seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 7px 12px;
+  border-radius: 6px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.seg-btn.active {
+  background: var(--navy-900);
+  color: #ffffff;
+}
+
+.sample-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.doc-textarea {
+  width: 100%;
+  min-height: 380px;
+  flex: 1;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  color: var(--text);
+  background: #f8fafc;
+}
+
+.doc-textarea:focus {
+  outline: 2px solid var(--royal-600);
+  outline-offset: -1px;
+  background: #ffffff;
+}
+
+.json-viewer {
+  margin: 0;
+  min-height: 380px;
+  max-height: 520px;
+  flex: 1;
+  overflow: auto;
+  border: 1px solid var(--navy-800);
+  border-radius: 8px;
+  padding: 14px;
+  background: var(--navy-950);
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.placeholder-text {
+  color: #94a3b8;
+}
+
+.panel-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.meta-text {
+  font-size: 0.8125rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.meta-text.over-limit {
+  color: var(--error-text);
+  font-weight: 600;
+}
+
+.action-group {
+  display: flex;
+  gap: 8px;
+}
+
+button {
+  font-family: inherit;
+  transition: background-color 150ms ease, border-color 150ms ease, opacity 150ms ease;
+}
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--royal-600);
+  color: #ffffff;
+  border: 1px solid var(--royal-600);
+  border-radius: 8px;
+  padding: 9px 16px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--royal-700);
+}
+
+.btn-secondary {
+  background: #ffffff;
+  color: var(--navy-900);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 14px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: #f1f5f9;
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-ghost:hover:not(:disabled) {
+  color: var(--navy-900);
+  background: #eef2f7;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.status-text {
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.status-idle { color: var(--muted); }
+.status-loading { color: var(--royal-600); }
+.status-success { color: var(--success-text); }
+.status-error { color: var(--error-text); }
+
+.banner {
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 0.875rem;
+  border: 1px solid transparent;
+}
+
+.banner.success {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.banner.error {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+
+.banner.warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.error-list {
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  color: var(--error-text);
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-size: 0.8125rem;
+}
+
+.error-list ul {
+  margin: 6px 0 0 18px;
+  padding: 0;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.footer {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 0 24px 32px;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  border: 0;
+}
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/templates/index.html ===
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Structured LLM JSON Extractor</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <h1 class="brand">Structured LLM JSON Extractor</h1>
+      <p class="subtitle">Gemini API &middot; Few-Shot Prompting &middot; Pydantic Validation</p>
+    </div>
+  </header>
+
+  <main class="container" data-max-chars="{{ max_chars }}">
+    <section class="intro">
+      <p>
+        Convert unstructured invoice and resume text into strictly validated, machine-readable JSON.
+        Every model response is verified against Pydantic schemas with <code>extra="forbid"</code> before display or download.
+      </p>
+    </section>
+
+    <div class="workspace">
+      <!-- Input Panel -->
+      <section class="panel" aria-label="Document Input">
+        <div class="panel-header">
+          <h2>Document Input</h2>
+          <div class="segmented" role="tablist" aria-label="Document Category">
+            <button type="button" class="seg-btn active" data-category="invoice" role="tab" aria-selected="true">
+              Invoice Extraction
+            </button>
+            <button type="button" class="seg-btn" data-category="resume" role="tab" aria-selected="false">
+              Resume Extraction
+            </button>
+          </div>
+        </div>
+
+        <div class="sample-row">
+          <button type="button" id="loadSampleInvoice" class="btn-secondary">Load Sample Invoice</button>
+          <button type="button" id="loadSampleResume" class="btn-secondary">Load Sample Resume</button>
+          <button type="button" id="clearText" class="btn-ghost">Clear Text</button>
+        </div>
+
+        <label for="documentInput" class="sr-only">Unstructured document text</label>
+        <textarea
+          id="documentInput"
+          class="doc-textarea"
+          placeholder="Paste unstructured invoice or resume text here, or load a sample document above..."
+          spellcheck="false"
+        ></textarea>
+
+        <div class="panel-footer">
+          <span id="charCount" class="meta-text">0 / {{ "{:,}".format(max_chars) }} chars</span>
+          <button type="button" id="extractBtn" class="btn-primary">
+            <span id="extractSpinner" class="spinner hidden" aria-hidden="true"></span>
+            <span id="extractLabel">Extract Information</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Output Panel -->
+      <section class="panel" aria-label="Validated JSON Output">
+        <div class="panel-header">
+          <h2>Validated JSON Output</h2>
+          <span id="statusIndicator" class="status-text status-idle">Ready</span>
+        </div>
+
+        <div id="validationBanner" class="banner hidden" role="status"></div>
+
+        <pre id="jsonOutput" class="json-viewer" aria-live="polite"><span class="placeholder-text">Validated JSON will appear here after extraction.</span></pre>
+
+        <div id="errorDetails" class="error-list hidden" role="alert"></div>
+
+        <div class="panel-footer">
+          <span id="fileHint" class="meta-text">Filename: extracted_invoice.json</span>
+          <div class="action-group">
+            <button type="button" id="copyBtn" class="btn-secondary" disabled>Copy JSON</button>
+            <button type="button" id="downloadBtn" class="btn-primary" disabled>Download JSON</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <p>Structured LLM JSON Extractor &middot; Powered by Google Gemini (google-genai) &amp; Pydantic v2</p>
+  </footer>
+
+  <script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+</html>
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/tests/test_extractor.py ===
+"""Unit tests for the extraction engine using mocked Gemini responses."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from extractor import (
+    ExtractionError,
+    convert_to_json,
+    extract_invoice,
+    extract_resume,
+    validate_extracted_data,
+)
+from schemas import Invoice
+
+
+class MockModels:
+    """Simple sequential fake for client.models.generate_content."""
+
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self.calls: int = 0
+
+    def generate_content(self, **kwargs):
+        if not self._responses:
+            raise AssertionError("Unexpected extra Gemini call.")
+        self.calls += 1
+        return SimpleNamespace(text=self._responses.pop(0))
+
+
+class MockGenAIClient:
+    """Drop-in mock for google.genai.Client."""
+
+    def __init__(self, responses: list[str]) -> None:
+        self.models = MockModels(responses)
+
+
+def test_extract_invoice_success_with_mock() -> None:
+    payload = {
+        "invoice_number": "INV-2025-01",
+        "invoice_date": "2025-10-01",
+        "due_date": "2025-10-31",
+        "seller_name": "Acme SaaS Inc.",
+        "seller_address": "100 Main St",
+        "seller_email": "ar@acmesaas.com",
+        "buyer_name": "Beta Corp",
+        "buyer_address": "200 Oak Ave",
+        "currency": "USD",
+        "subtotal": 500.0,
+        "tax_amount": 50.0,
+        "discount": 0.0,
+        "total_amount": 550.0,
+        "payment_status": "Paid",
+        "payment_method": "Card",
+        "line_items": [
+            {
+                "description": "Monthly Plan",
+                "quantity": 1.0,
+                "unit_price": 500.0,
+                "tax_rate": 10.0,
+                "line_total": 500.0,
+            }
+        ],
+    }
+    client = MockGenAIClient([json.dumps(payload)])
+    result = extract_invoice("Invoice INV-2025-01 total $550", client=client)
+
+    assert result["validated"] is True
+    assert result["retried"] is False
+    assert result["filename"] == "extracted_invoice.json"
+    assert json.loads(result["json_text"])["invoice_number"] == "INV-2025-01"
+
+
+def test_extract_resume_success_with_mock() -> None:
+    payload = {
+        "full_name": "Maya Patel",
+        "email": "maya@example.com",
+        "phone_number": None,
+        "address": "Mumbai, India",
+        "professional_summary": "Data engineer.",
+        "skills": ["Python", "SQL"],
+        "education": [],
+        "work_experience": [],
+        "projects": [],
+        "certifications": [],
+        "languages": ["English"],
+        "linkedin_url": None,
+        "github_url": None,
+    }
+    client = MockGenAIClient([json.dumps(payload)])
+    result = extract_resume("Maya Patel - Data engineer", client=client)
+
+    assert result["validated"] is True
+    assert result["filename"] == "extracted_resume.json"
+    assert result["data"]["full_name"] == "Maya Patel"
+
+
+def test_empty_document_input_rejected() -> None:
+    client = MockGenAIClient([])
+    with pytest.raises(ExtractionError) as exc_info:
+        extract_invoice("   ", client=client)
+    assert exc_info.value.code == "EMPTY_INPUT"
+    assert client.models.calls == 0
+
+
+def test_invalid_json_response_fails_validation() -> None:
+    client = MockGenAIClient(["this is not valid json", "still broken {"])
+    with pytest.raises(ExtractionError) as exc_info:
+        extract_invoice("Invoice #42", client=client, max_retries=1)
+    assert exc_info.value.code == "INVALID_JSON"
+    assert client.models.calls == 2
+
+
+def test_retry_recovers_from_schema_validation_error() -> None:
+    invalid_first = json.dumps({"invoice_number": "INV-9", "unexpected": 123})
+    valid_second = json.dumps({"invoice_number": "INV-9", "line_items": []})
+    client = MockGenAIClient([invalid_first, valid_second])
+
+    result = extract_invoice("Invoice #9", client=client, max_retries=1)
+    assert result["validated"] is True
+    assert result["retried"] is True
+    assert result["attempts"] == 2
+
+
+def test_validate_extracted_data_rejects_unexpected_keys() -> None:
+    with pytest.raises(ExtractionError) as exc_info:
+        validate_extracted_data('{"invoice_number": "INV-1", "rogue": true}', Invoice)
+    assert exc_info.value.code == "SCHEMA_VALIDATION_ERROR"
+    assert any(err["field"] == "rogue" for err in exc_info.value.validation_errors)
+
+
+def test_convert_to_json_outputs_clean_indented_json() -> None:
+    model = Invoice.model_validate({"invoice_number": "INV-55", "currency": "USD"})
+    formatted = convert_to_json(model)
+    assert "```" not in formatted
+    assert "\n  " in formatted
+    assert json.loads(formatted)["invoice_number"] == "INV-55"
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/tests/test_prompts.py ===
+"""Unit tests for parameterized prompt templates and few-shot examples."""
+
+from __future__ import annotations
+
+import pytest
+
+from prompts import (
+    INVOICE_FEW_SHOT_EXAMPLES,
+    RESUME_FEW_SHOT_EXAMPLES,
+    build_invoice_prompt,
+    build_resume_prompt,
+    build_retry_prompt,
+)
+from schemas import Invoice, Resume
+
+
+def test_invoice_few_shot_examples_match_schema() -> None:
+    assert len(INVOICE_FEW_SHOT_EXAMPLES) >= 2
+    for example in INVOICE_FEW_SHOT_EXAMPLES:
+        assert example["input"].strip()
+        validated = Invoice.model_validate(example["output"])
+        assert validated.invoice_number is not None
+
+
+def test_resume_few_shot_examples_match_schema() -> None:
+    assert len(RESUME_FEW_SHOT_EXAMPLES) >= 2
+    for example in RESUME_FEW_SHOT_EXAMPLES:
+        assert example["input"].strip()
+        validated = Resume.model_validate(example["output"])
+        assert validated.full_name is not None
+
+
+def test_build_invoice_prompt_injects_document_text() -> None:
+    doc = "Invoice #999 from Acme Co total $250"
+    prompt = build_invoice_prompt(doc)
+    assert doc in prompt
+    assert "### TARGET DOCUMENT" in prompt
+    assert "NEVER copy any value from the examples" in prompt
+
+
+def test_build_resume_prompt_injects_document_text() -> None:
+    doc = "Jordan Lee - Software Developer - Python, SQL"
+    prompt = build_resume_prompt(doc)
+    assert doc in prompt
+    assert "linkedin_url" in prompt
+    assert "github_url" in prompt
+
+
+def test_build_prompts_reject_empty_document() -> None:
+    with pytest.raises(ValueError):
+        build_invoice_prompt("   ")
+    with pytest.raises(ValueError):
+        build_resume_prompt("")
+
+
+def test_build_retry_prompt_includes_errors_and_output() -> None:
+    prompt = build_retry_prompt(
+        document_text="Invoice #1",
+        previous_output='{"bad": true}',
+        validation_errors='[{"field": "bad", "message": "Extra inputs are not permitted"}]',
+    )
+    assert "Extra inputs are not permitted" in prompt
+    assert "Invoice #1" in prompt
+=== END FILE ===
+
+=== FILE: Structured-LLM-JSON-Extractor/tests/test_schemas.py ===
+"""Unit tests for strict Pydantic v2 Invoice and Resume schemas."""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from schemas import Invoice, InvoiceItem, Resume
+
+
+def test_valid_invoice_schema() -> None:
+    payload = {
+        "invoice_number": "INV-1001",
+        "invoice_date": "2025-11-18",
+        "due_date": "2025-12-18",
+        "seller_name": "Meridian Data Labs",
+        "seller_address": "Pune, India",
+        "seller_email": "billing@meridiandatalabs.in",
+        "buyer_name": "Kestrel Logistics",
+        "buyer_address": "Austin, TX",
+        "currency": "USD",
+        "subtotal": 1000.0,
+        "tax_amount": 100.0,
+        "discount": 50.0,
+        "total_amount": 1050.0,
+        "payment_status": "Pending",
+        "payment_method": "Wire Transfer",
+        "line_items": [
+            {
+                "description": "API Integration",
+                "quantity": 1,
+                "unit_price": 1000,
+                "tax_rate": 10,
+                "line_total": 1000,
+            }
+        ],
+    }
+    invoice = Invoice.model_validate(payload)
+    assert invoice.invoice_number == "INV-1001"
+    assert invoice.total_amount == 1050.0
+    assert len(invoice.line_items) == 1
+    assert invoice.line_items[0].quantity == 1.0
+
+
+def test_invoice_missing_optional_fields() -> None:
+    invoice = Invoice.model_validate({"invoice_number": "MIN-01"})
+    assert invoice.seller_email is None
+    assert invoice.subtotal is None
+    assert invoice.line_items == []
+
+
+def test_invoice_invalid_email_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Invoice.model_validate({"seller_email": "not-an-email"})
+
+
+def test_invoice_unexpected_field_forbidden() -> None:
+    with pytest.raises(ValidationError):
+        Invoice.model_validate({"invoice_number": "INV-1", "extra_field": "nope"})
+
+
+def test_invoice_invalid_numeric_type_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Invoice.model_validate({"total_amount": "1200.00"})
+    with pytest.raises(ValidationError):
+        InvoiceItem.model_validate({"description": "Item", "quantity": True})
+
+
+def test_valid_resume_schema() -> None:
+    payload = {
+        "full_name": "Rohan Deshmukh",
+        "email": "rohan.deshmukh@example.com",
+        "phone_number": "+91 97654 32109",
+        "address": "Bengaluru, India",
+        "professional_summary": "Python and Generative AI engineer.",
+        "skills": ["Python", "Flask", "Pydantic"],
+        "education": [
+            {
+                "institution": "VIT Pune",
+                "degree": "B.Tech",
+                "field_of_study": "Computer Science",
+                "start_date": "2019",
+                "end_date": "2023",
+                "grade_or_cgpa": "8.94/10",
+            }
+        ],
+        "work_experience": [
+            {
+                "company": "Clearbridge Systems",
+                "job_title": "Associate AI Engineer",
+                "start_date": "2023",
+                "end_date": "Present",
+                "responsibilities": ["Built structured extraction APIs."],
+            }
+        ],
+        "projects": [
+            {
+                "project_name": "ContractLens",
+                "description": "Structured JSON extractor.",
+                "technologies_used": ["Python", "Gemini"],
+            }
+        ],
+        "certifications": ["GCP ACE"],
+        "languages": ["English", "Hindi"],
+        "linkedin_url": "https://linkedin.com/in/rohandeshmukh-ai",
+        "github_url": "https://github.com/rohandeshmukh",
+    }
+    resume = Resume.model_validate(payload)
+    assert resume.full_name == "Rohan Deshmukh"
+    assert len(resume.projects) == 1
+
+
+def test_resume_missing_optional_fields() -> None:
+    resume = Resume.model_validate({})
+    assert resume.full_name is None
+    assert resume.skills == []
+    assert resume.education == []
+
+
+def test_resume_invalid_email_and_url_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Resume.model_validate({"email": "bad@@example"})
+    with pytest.raises(ValidationError):
+        Resume.model_validate({"github_url": "javascript:alert(1)"})
+
+
+def test_resume_unexpected_field_forbidden() -> None:
+    with pytest.raises(ValidationError):
+        Resume.model_validate({"full_name": "Alex", "salary_expectation": 90000})
+=== END FILE ===
